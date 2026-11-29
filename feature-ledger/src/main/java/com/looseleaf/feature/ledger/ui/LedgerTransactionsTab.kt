@@ -75,6 +75,7 @@ import com.looseleaf.app.ui.components.ArchiveDivider
 import com.looseleaf.app.ui.components.ArchiveEmptyState
 import com.looseleaf.app.ui.components.ArchiveSwipeRevealRow
 import com.looseleaf.app.ui.components.FolioGlyphs
+import com.looseleaf.app.utils.CurrencyCatalog
 import com.looseleaf.app.utils.FormatUtils
 import com.looseleaf.feature.ledger.theme.LedgerCategoryColors
 import com.looseleaf.feature.ledger.theme.LedgerTheme
@@ -158,6 +159,22 @@ internal fun TransactionsLedgerTab(
     val totalIncome = summary.totalIncome
     val monthBalance = summary.balance
     val categoryTotals = summary.categoryTotals
+    val foreignExpenseTotals = remember(transactions) {
+        transactions
+            .filter {
+                isExpenseTransaction(it) &&
+                    it.source != "installment_repay" &&
+                    CurrencyCatalog.isForeign(it.currency) &&
+                    it.originalAmount > 0L
+            }
+            .groupBy { CurrencyCatalog.normalizeCode(it.currency) }
+            .map { (code, list) ->
+                val sumOrig = list.sumOf { it.originalAmount }
+                val sumCny = list.sumOf { it.amount }
+                Triple(code, sumOrig, sumCny)
+            }
+            .sortedByDescending { it.third }
+    }
 
     var selectedCategoryFilter by rememberSaveable(selectedYearMonth.toString()) { mutableStateOf<String?>(null) }
     val visibleTransactions = remember(transactions, selectedCategoryFilter) {
@@ -423,6 +440,20 @@ internal fun TransactionsLedgerTab(
                                     )
                                 }
                             }
+                        }
+
+                        if (foreignExpenseTotals.isNotEmpty() && !isPrivacyMasked) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            val foreignSummaryStr = foreignExpenseTotals.joinToString(" · ") { (code, sumOrig, _) ->
+                                CurrencyCatalog.formatAmount(sumOrig, code)
+                            }
+                            Text(
+                                text = "含外币支出：$foreignSummaryStr",
+                                style = ArchiveTextStyles.meta,
+                                color = colors.textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
 
@@ -859,11 +890,22 @@ private fun TransactionRowItem(
 
         Spacer(modifier = Modifier.width(12.dp))
 
-        Text(
-            text = displayAmount,
-            style = ArchiveTextStyles.amount,
-            textAlign = TextAlign.End,
-            color = if (isIncome) colors.income else colors.expense
-        )
+        val isForeign = !isPrivacyMasked && CurrencyCatalog.isForeign(tx.currency) && tx.originalAmount > 0L
+        Column(horizontalAlignment = Alignment.End) {
+            Text(
+                text = displayAmount,
+                style = ArchiveTextStyles.amount,
+                textAlign = TextAlign.End,
+                color = if (isIncome) colors.income else colors.expense
+            )
+            if (isForeign) {
+                Text(
+                    text = CurrencyCatalog.formatAmount(tx.originalAmount, tx.currency),
+                    style = ArchiveTextStyles.meta,
+                    textAlign = TextAlign.End,
+                    color = colors.textMuted
+                )
+            }
+        }
     }
 }

@@ -36,6 +36,9 @@ class AutoLedgerQuickActionReceiver : BroadcastReceiver() {
 
                 val updatedReq = CreateTransactionRequest(
                     amount = entity.amount,
+                    currency = entity.currency,
+                    originalAmount = entity.originalAmount.takeIf { it > 0L },
+                    exchangeRate = entity.exchangeRate.takeIf { it > 0.0 },
                     type = entity.type,
                     category = targetCategory,
                     title = entity.title,

@@ -5,6 +5,7 @@ import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
 import com.looseleaf.app.model.Transaction
+import com.looseleaf.app.utils.CurrencyCatalog
 import com.looseleaf.app.utils.FormatUtils
 
 /**
@@ -23,7 +24,10 @@ data class CachedTransactionEntity(
     @PrimaryKey(autoGenerate = true)
     @ColumnInfo(name = "local_id") val localId: Long = 0,
     @ColumnInfo(name = "server_id") val serverId: Long? = null,
-    @ColumnInfo(name = "amount") val amount: Long, // 单位：分
+    @ColumnInfo(name = "amount") val amount: Long, // 本位币人民币分
+    @ColumnInfo(name = "currency", defaultValue = "'CNY'") val currency: String = "CNY",
+    @ColumnInfo(name = "original_amount", defaultValue = "0") val originalAmount: Long = 0L,
+    @ColumnInfo(name = "exchange_rate", defaultValue = "1.0") val exchangeRate: Double = 1.0,
     @ColumnInfo(name = "type") val type: String = "expense", // 'expense' | 'income'
     @ColumnInfo(name = "category") val category: String,
     @ColumnInfo(name = "title") val title: String,
@@ -52,63 +56,79 @@ data class CachedTransactionEntity(
     @ColumnInfo(name = "deleted_at") val deletedAt: String? = null
 )
 
-fun CachedTransactionEntity.toDomainModel(): Transaction = Transaction(
-    id = serverId ?: -localId,
-    amount = amount,
-    type = type,
-    category = category,
-    title = title,
-    note = note,
-    paymentMethod = paymentMethod,
-    occurredAt = occurredAt,
-    wishId = wishId,
-    isInstallment = isInstallment,
-    installmentChannelCode = installmentChannelCode,
-    installmentTotalAmount = installmentTotalAmount,
-    installmentMonths = installmentMonths,
-    installmentMonthlyPay = installmentMonthlyPay,
-    installmentRemainMonths = installmentRemainMonths,
-    repaymentDay = repaymentDay,
-    source = source,
-    installmentPlanId = installmentPlanId,
-    installmentItemId = installmentItemId,
-    principalAmount = principalAmount,
-    feeAmount = feeAmount,
-    syncStatus = syncStatus,
-    createdAt = createdAt,
-    updatedAt = updatedAt,
-    deletedAt = deletedAt
-)
+fun CachedTransactionEntity.toDomainModel(): Transaction {
+    val normCurrency = CurrencyCatalog.normalizeCode(currency)
+    val effectiveOriginal = if (originalAmount > 0L) originalAmount else if (normCurrency == "CNY") amount else 0L
+    val effectiveRate = if (exchangeRate > 0.0) exchangeRate else 1.0
+    return Transaction(
+        id = serverId ?: -localId,
+        amount = amount,
+        currency = normCurrency,
+        originalAmount = effectiveOriginal,
+        exchangeRate = effectiveRate,
+        type = type,
+        category = category,
+        title = title,
+        note = note,
+        paymentMethod = paymentMethod,
+        occurredAt = occurredAt,
+        wishId = wishId,
+        isInstallment = isInstallment,
+        installmentChannelCode = installmentChannelCode,
+        installmentTotalAmount = installmentTotalAmount,
+        installmentMonths = installmentMonths,
+        installmentMonthlyPay = installmentMonthlyPay,
+        installmentRemainMonths = installmentRemainMonths,
+        repaymentDay = repaymentDay,
+        source = source,
+        installmentPlanId = installmentPlanId,
+        installmentItemId = installmentItemId,
+        principalAmount = principalAmount,
+        feeAmount = feeAmount,
+        syncStatus = syncStatus,
+        createdAt = createdAt,
+        updatedAt = updatedAt,
+        deletedAt = deletedAt
+    )
+}
 
-fun Transaction.toCacheEntity(localId: Long = 0): CachedTransactionEntity = CachedTransactionEntity(
-    localId = localId,
-    serverId = if (id > 0) id else null,
-    amount = amount,
-    type = type,
-    category = category,
-    title = title,
-    note = note,
-    paymentMethod = paymentMethod,
-    occurredAt = FormatUtils.normalizeBeijingIsoOrRaw(occurredAt),
-    cityCode = null,
-    wishId = wishId,
-    isInstallment = isInstallment ?: false,
-    installmentChannelCode = installmentChannelCode,
-    installmentTotalAmount = installmentTotalAmount,
-    installmentMonths = installmentMonths,
-    installmentMonthlyPay = installmentMonthlyPay,
-    installmentRemainMonths = installmentRemainMonths,
-    repaymentDay = repaymentDay,
-    source = source,
-    installmentPlanId = installmentPlanId,
-    installmentItemId = installmentItemId,
-    principalAmount = principalAmount,
-    feeAmount = feeAmount,
-    syncStatus = syncStatus ?: "SYNCED",
-    createdAt = createdAt ?: occurredAt,
-    updatedAt = updatedAt,
-    deletedAt = deletedAt
-)
+fun Transaction.toCacheEntity(localId: Long = 0): CachedTransactionEntity {
+    val normCurrency = CurrencyCatalog.normalizeCode(currency)
+    val effectiveOriginal = if (originalAmount > 0L) originalAmount else if (normCurrency == "CNY") amount else 0L
+    val effectiveRate = if (exchangeRate > 0.0) exchangeRate else 1.0
+    return CachedTransactionEntity(
+        localId = localId,
+        serverId = if (id > 0) id else null,
+        amount = amount,
+        currency = normCurrency,
+        originalAmount = effectiveOriginal,
+        exchangeRate = effectiveRate,
+        type = type,
+        category = category,
+        title = title,
+        note = note,
+        paymentMethod = paymentMethod,
+        occurredAt = FormatUtils.normalizeBeijingIsoOrRaw(occurredAt),
+        cityCode = null,
+        wishId = wishId,
+        isInstallment = isInstallment ?: false,
+        installmentChannelCode = installmentChannelCode,
+        installmentTotalAmount = installmentTotalAmount,
+        installmentMonths = installmentMonths,
+        installmentMonthlyPay = installmentMonthlyPay,
+        installmentRemainMonths = installmentRemainMonths,
+        repaymentDay = repaymentDay,
+        source = source,
+        installmentPlanId = installmentPlanId,
+        installmentItemId = installmentItemId,
+        principalAmount = principalAmount,
+        feeAmount = feeAmount,
+        syncStatus = syncStatus ?: "SYNCED",
+        createdAt = createdAt ?: occurredAt,
+        updatedAt = updatedAt,
+        deletedAt = deletedAt
+    )
+}
 
 /**
  * 账本独立发件箱事件实体

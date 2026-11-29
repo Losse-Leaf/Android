@@ -29,6 +29,7 @@ import com.looseleaf.app.model.Transaction
 import com.looseleaf.app.model.UpsertCategoryRuleRequest
 import com.looseleaf.app.theme.ArchiveLines
 import com.looseleaf.app.ui.components.*
+import com.looseleaf.app.utils.CurrencyCatalog
 import com.looseleaf.app.utils.FormatUtils
 import com.looseleaf.feature.ledger.data.LedgerRepository
 import com.looseleaf.feature.ledger.service.AutoLedgerCategoryMemory
@@ -53,16 +54,34 @@ internal fun EditTransactionSheet(
     onTransactionDeletedWithUndo: (ArchiveSnackbarData) -> Unit,
     onOpenInstallmentPlanDetail: (InstallmentPlanDetailResponse) -> Unit,
     expenseCategoryOptions: List<CategoryOption> = expenseCategories.map { CategoryOption(scope = "expense", name = it) },
-    incomeCategoryOptions: List<CategoryOption> = incomeCategories.map { CategoryOption(scope = "income", name = it) }
+    incomeCategoryOptions: List<CategoryOption> = incomeCategories.map { CategoryOption(scope = "income", name = it) },
+    exchangeRates: Map<String, Double> = CurrencyCatalog.DEFAULT_RATES_TO_CNY
 ) {
     val context = LocalContext.current
     val colors = LedgerTheme.colors
     val scope = rememberCoroutineScope()
     val isInstallmentRepay = tx.source == "installment_repay"
 
+    val initialCurrency = remember(tx.id) { CurrencyCatalog.normalizeCode(tx.currency) }
+    var editCurrency by remember(tx.id) { mutableStateOf(initialCurrency) }
+    var showCurrencyPicker by remember { mutableStateOf(false) }
+
+    val initialOrigMinor = remember(tx.id) {
+        if (CurrencyCatalog.isForeign(initialCurrency) && tx.originalAmount > 0L) tx.originalAmount else tx.amount
+    }
     var editAmount by remember(tx.id) {
+        mutableStateOf(CurrencyCatalog.formatEditableAmount(initialOrigMinor, initialCurrency))
+    }
+    var editCnyAmount by remember(tx.id) {
         mutableStateOf(FormatUtils.centsToYuanString(tx.amount, includeSymbol = false))
     }
+    var editRateText by remember(tx.id) {
+        mutableStateOf(CurrencyCatalog.formatRate(if (tx.exchangeRate > 0.0) tx.exchangeRate else 1.0))
+    }
+
+    val isForeignCurrency = !isInstallmentRepay && CurrencyCatalog.isForeign(editCurrency)
+    val referenceRate = exchangeRates[editCurrency] ?: CurrencyCatalog.defaultRateToCny(editCurrency)
+
     var editTitle by remember(tx.id) { mutableStateOf(tx.title) }
     var editNote by remember(tx.id) { mutableStateOf(tx.note ?: "") }
     var editCategory by remember(tx.id) { mutableStateOf(tx.category) }
@@ -93,21 +112,41 @@ internal fun EditTransactionSheet(
         userChannels.firstOrNull { it.code == editChannelCode } ?: userChannels.firstOrNull()
     }
 
-    val previewCents = if (isInstallmentRepay) tx.amount else FormatUtils.yuanToCents(editAmount)
+    val previewCents = if (isInstallmentRepay) {
+        tx.amount
+    } else if (isForeignCurrency) {
+        FormatUtils.yuanToCents(editCnyAmount)
+    } else {
+        FormatUtils.yuanToCents(editAmount)
+    }
 
     ArchiveSheet(
         onDismissRequest = onDismiss,
         title = "编辑账目",
         actionText = "保存修改",
         onAction = {
-            val cents = if (isInstallmentRepay) tx.amount else FormatUtils.yuanToCents(editAmount)
-            if (cents > 0) {
-                val submitInstallment = !isInstallmentRepay && editType == "expense" && editPayChoice == "installment"
-                val shouldClearInstallment = tx.isInstallment == true && (!submitInstallment || editType == "income")
+            val origCents = if (isInstallmentRepay) tx.amount else FormatUtils.yuanToCents(editAmount)
+            val effectiveRate = if (!isForeignCurrency) {
+                1.0
+            } else {
+                editRateText.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 } ?: referenceRate
+            }
+            val cnyCents = when {
+                isInstallmentRepay -> tx.amount
+                isForeignCurrency -> FormatUtils.yuanToCents(editCnyAmount).takeIf { it > 0L }
+                    ?: CurrencyCatalog.convertToCnyCents(origCents, effectiveRate)
+                else -> origCents
+            }
+            if (origCents > 0 && cnyCents > 0) {
+                val submitInstallment = !isInstallmentRepay && !isForeignCurrency && editType == "expense" && editPayChoice == "installment"
+                val shouldClearInstallment = tx.isInstallment == true && (!submitInstallment || editType == "income" || isForeignCurrency)
                 val effectivePeriods = (editPeriodsText.toIntOrNull() ?: 12).coerceIn(1, 60)
                 scope.launch {
                     val req = CreateTransactionRequest(
-                        amount = cents,
+                        amount = cnyCents,
+                        currency = if (isInstallmentRepay) "CNY" else editCurrency,
+                        originalAmount = if (isInstallmentRepay) tx.amount else origCents,
+                        exchangeRate = if (isInstallmentRepay) 1.0 else effectiveRate,
                         type = editType,
                         category = editCategory,
                         title = editTitle.trim().ifBlank { editCategory },
@@ -117,9 +156,9 @@ internal fun EditTransactionSheet(
                         isInstallment = submitInstallment,
                         clearInstallment = shouldClearInstallment,
                         installmentChannelCode = if (submitInstallment) (selectedChannel?.code ?: tx.installmentChannelCode) else null,
-                        installmentTotalAmount = if (submitInstallment) cents else null,
+                        installmentTotalAmount = if (submitInstallment) cnyCents else null,
                         installmentMonths = if (submitInstallment) effectivePeriods else null,
-                        installmentMonthlyPay = if (submitInstallment) (cents / effectivePeriods) else null,
+                        installmentMonthlyPay = if (submitInstallment) (cnyCents / effectivePeriods) else null,
                         installmentRemainMonths = if (submitInstallment) {
                             if (tx.isInstallment == true) tx.installmentRemainMonths else effectivePeriods
                         } else null,
@@ -228,14 +267,85 @@ internal fun EditTransactionSheet(
                     modifier = Modifier.padding(start = 4.dp)
                 )
             } else {
-                ArchiveField(
-                    value = editAmount,
-                    onValueChange = { editAmount = FormatUtils.sanitizeDecimalYuanInput(it) },
-                    label = "金额 (元)",
-                    isNumeric = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    singleLine = true
-                )
+                val currencyInfo = remember(editCurrency) { CurrencyCatalog.infoOf(editCurrency) }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.Bottom
+                ) {
+                    ArchiveField(
+                        value = editAmount,
+                        onValueChange = { raw ->
+                            val cleaned = FormatUtils.sanitizeDecimalYuanInput(raw)
+                            editAmount = cleaned
+                            if (isForeignCurrency) {
+                                val orig = FormatUtils.yuanToCents(cleaned)
+                                val rate = editRateText.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 } ?: referenceRate
+                                editCnyAmount = if (orig > 0L) {
+                                    FormatUtils.centsToYuanString(CurrencyCatalog.convertToCnyCents(orig, rate), includeSymbol = false)
+                                } else {
+                                    "0.00"
+                                }
+                            }
+                        },
+                        label = if (isForeignCurrency) "原币金额 (${currencyInfo.code})" else "金额 (元)",
+                        isNumeric = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    ArchiveSelectableCapsule(
+                        text = "${currencyInfo.symbol.trim()} ${currencyInfo.code}",
+                        selected = isForeignCurrency,
+                        onClick = { showCurrencyPicker = true },
+                        modifier = Modifier.padding(bottom = 4.dp)
+                    )
+                }
+
+                if (isForeignCurrency) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        ArchiveField(
+                            value = editCnyAmount,
+                            onValueChange = { raw ->
+                                val cleaned = FormatUtils.sanitizeDecimalYuanInput(raw)
+                                editCnyAmount = cleaned
+                                val cny = FormatUtils.yuanToCents(cleaned)
+                                val orig = FormatUtils.yuanToCents(editAmount)
+                                if (cny > 0L && orig > 0L) {
+                                    editRateText = CurrencyCatalog.formatRate(CurrencyCatalog.computeRate(cny, orig))
+                                }
+                            },
+                            label = "实扣人民币 (¥)",
+                            isNumeric = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        ArchiveField(
+                            value = editRateText,
+                            onValueChange = { raw ->
+                                val cleaned = sanitizeRateInput(raw)
+                                editRateText = cleaned
+                                val rate = cleaned.toDoubleOrNull()
+                                val orig = FormatUtils.yuanToCents(editAmount)
+                                if (rate != null && rate > 0.0 && orig > 0L) {
+                                    editCnyAmount = FormatUtils.centsToYuanString(
+                                        CurrencyCatalog.convertToCnyCents(orig, rate),
+                                        includeSymbol = false
+                                    )
+                                }
+                            },
+                            label = "汇率 (1 $editCurrency = ? CNY)",
+                            isNumeric = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
             }
 
             ArchiveField(
@@ -330,7 +440,7 @@ internal fun EditTransactionSheet(
                 }
             )
 
-            if (!isInstallmentRepay && editType == "expense") {
+            if (!isInstallmentRepay && !isForeignCurrency && editType == "expense") {
                 InstallmentConfigSection(
                     periodsText = editPeriodsText,
                     onPeriodsTextChange = { editPeriodsText = it },
@@ -434,5 +544,34 @@ internal fun EditTransactionSheet(
                 )
             }
         }
+    }
+
+    if (showCurrencyPicker) {
+        CurrencyPickerSheet(
+            selectedCurrency = editCurrency,
+            exchangeRates = exchangeRates,
+            onSelect = { newCode ->
+                if (newCode != editCurrency) {
+                    if (newCode == "CNY") {
+                        editCurrency = "CNY"
+                        editAmount = editCnyAmount
+                        editRateText = "1"
+                    } else {
+                        val refRate = exchangeRates[newCode] ?: CurrencyCatalog.defaultRateToCny(newCode)
+                        val orig = FormatUtils.yuanToCents(editAmount)
+                        editCurrency = newCode
+                        editRateText = CurrencyCatalog.formatRate(refRate)
+                        editPayChoice = "full"
+                        if (orig > 0L) {
+                            editCnyAmount = FormatUtils.centsToYuanString(
+                                CurrencyCatalog.convertToCnyCents(orig, refRate),
+                                includeSymbol = false
+                            )
+                        }
+                    }
+                }
+            },
+            onDismiss = { showCurrencyPicker = false }
+        )
     }
 }

@@ -20,7 +20,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         CachedTransactionEntity::class,
         LedgerOutboxEventEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = true
 )
 internal abstract class LedgerDatabase : RoomDatabase() {
@@ -122,6 +122,16 @@ internal abstract class LedgerDatabase : RoomDatabase() {
             }
         }
 
+        /** 3 → 4 迁移：增加多币种字段 (currency / original_amount / exchange_rate) */
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `cached_transactions` ADD COLUMN `currency` TEXT NOT NULL DEFAULT 'CNY'")
+                db.execSQL("ALTER TABLE `cached_transactions` ADD COLUMN `original_amount` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `cached_transactions` ADD COLUMN `exchange_rate` REAL NOT NULL DEFAULT 1.0")
+                db.execSQL("UPDATE `cached_transactions` SET `original_amount` = `amount` WHERE `original_amount` = 0")
+            }
+        }
+
         fun getInstance(context: Context): LedgerDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -129,7 +139,7 @@ internal abstract class LedgerDatabase : RoomDatabase() {
                     LedgerDatabase::class.java,
                     DB_NAME
                 )
-                    .addMigrations(MIGRATION_2_3, MIGRATION_1_3)
+                    .addMigrations(MIGRATION_2_3, MIGRATION_1_3, MIGRATION_3_4)
                     .build()
                     .also { instance = it }
             }

@@ -44,6 +44,7 @@ import com.looseleaf.app.theme.ArchiveLines
 import com.looseleaf.app.ui.components.*
 import com.looseleaf.app.utils.CategorizationConfidence
 import com.looseleaf.app.utils.CategorizationInput
+import com.looseleaf.app.utils.CurrencyCatalog
 import com.looseleaf.app.utils.FormatUtils
 import com.looseleaf.app.utils.TransactionCategorizer
 import com.looseleaf.feature.ledger.data.LedgerRepository
@@ -80,6 +81,7 @@ internal fun QuickRecordSheet(
     onTransactionCreated: () -> Unit,
     expenseCategoryOptions: List<CategoryOption> = expenseCategories.map { CategoryOption(scope = "expense", name = it) },
     incomeCategoryOptions: List<CategoryOption> = incomeCategories.map { CategoryOption(scope = "income", name = it) },
+    exchangeRates: Map<String, Double> = CurrencyCatalog.DEFAULT_RATES_TO_CNY,
     ledgerRepository: LedgerRepository = LedgerRepository
 ) {
     val context = LocalContext.current
@@ -132,6 +134,11 @@ internal fun QuickRecordSheet(
     }
 
     var inputAmountString by rememberSaveable { mutableStateOf("0") }
+    var selectedCurrency by rememberSaveable { mutableStateOf("CNY") }
+    var customRateOverride by remember { mutableStateOf<Double?>(null) }
+    var customCnyOverrideCents by remember { mutableStateOf<Long?>(null) }
+    var showCurrencyPicker by remember { mutableStateOf(false) }
+    var showRateEditor by remember { mutableStateOf(false) }
     var noteText by rememberSaveable { mutableStateOf("") }
     var showAllCategories by rememberSaveable { mutableStateOf(false) }
     var showMoreDetails by rememberSaveable { mutableStateOf(false) }
@@ -218,6 +225,28 @@ internal fun QuickRecordSheet(
      * 现在所有判定都读这一个值，不会再出现「UI 说能提交、按钮不让提交」。
      */
     val submitCents = FormatUtils.resolveQuickRecordCents(effectiveCents, parsedNote?.amountCents)
+    val isForeignCurrency = CurrencyCatalog.isForeign(selectedCurrency)
+    val referenceRate = exchangeRates[selectedCurrency] ?: CurrencyCatalog.defaultRateToCny(selectedCurrency)
+    val effectiveRate = when {
+        !isForeignCurrency -> 1.0
+        customCnyOverrideCents != null && submitCents > 0L ->
+            CurrencyCatalog.computeRate(customCnyOverrideCents!!, submitCents)
+        customRateOverride != null -> customRateOverride!!
+        else -> referenceRate
+    }
+    val effectiveCnyCents = when {
+        !isForeignCurrency -> submitCents
+        submitCents <= 0L -> 0L
+        customCnyOverrideCents != null -> customCnyOverrideCents!!
+        else -> CurrencyCatalog.convertToCnyCents(submitCents, effectiveRate)
+    }
+
+    // 切换外币时关闭分期（分期仅支持人民币）
+    LaunchedEffect(isForeignCurrency) {
+        if (isForeignCurrency && payMethodChoice == "installment") {
+            payMethodChoice = "full"
+        }
+    }
 
     // 解析出明确正负号（如「+5000 工资」「-50 餐饮」）时同步切换界面收支标签，保证界面与提交一致；
     // 无正负号则沿用当前选中的 selectedType。
@@ -230,7 +259,7 @@ internal fun QuickRecordSheet(
         }
     }
 
-    val isInstallment = (selectedType == "expense" && payMethodChoice == "installment")
+    val isInstallment = (selectedType == "expense" && !isForeignCurrency && payMethodChoice == "installment")
     val approxMonthly = if (effectivePeriods > 0) submitCents / effectivePeriods else 0L
 
     // 金额写入只走 FormatUtils.AmountInput：金额行是纯展示，系统键盘/粘贴无法绕过校验
@@ -253,6 +282,8 @@ internal fun QuickRecordSheet(
     fun clearAll() {
         inputAmountString = FormatUtils.AmountInput.clear()
         noteText = ""
+        customRateOverride = null
+        customCnyOverrideCents = null
         txOccurredAtMillis = System.currentTimeMillis()
     }
 
@@ -296,7 +327,10 @@ internal fun QuickRecordSheet(
             scope.launch {
                 try {
                     val req = CreateTransactionRequest(
-                        amount = cents,
+                        amount = if (isForeignCurrency) effectiveCnyCents else cents,
+                        currency = selectedCurrency,
+                        originalAmount = cents,
+                        exchangeRate = effectiveRate,
                         type = submitType,
                         category = submitCategory,
                         title = title,
@@ -437,15 +471,36 @@ internal fun QuickRecordSheet(
                     verticalAlignment = Alignment.Bottom,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        text = if (isIncome) "+¥" else "¥",
-                        style = com.looseleaf.app.theme.ArchiveTextStyles.amountHero.copy(fontSize = 26.sp),
-                        color = if (isAmountEmpty) colors.textMuted else amountTint,
-                        modifier = Modifier.padding(bottom = 6.dp)
-                    )
+                    val currencyInfo = remember(selectedCurrency) { CurrencyCatalog.infoOf(selectedCurrency) }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .padding(bottom = 4.dp)
+                            .clip(com.looseleaf.app.theme.ArchiveShapes.full)
+                            .background(if (isForeignCurrency) colors.accentSoft else colors.surfaceElevated)
+                            .clickable(role = Role.Button) { showCurrencyPicker = true }
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = "${if (isIncome) "+" else ""}${currencyInfo.symbol.trim()}",
+                            style = com.looseleaf.app.theme.ArchiveTextStyles.amountHero.copy(fontSize = 22.sp),
+                            color = if (isForeignCurrency) colors.archive.accentSmallText else if (isAmountEmpty) colors.textMuted else amountTint
+                        )
+                        Spacer(modifier = Modifier.width(2.dp))
+                        Icon(
+                            imageVector = FolioGlyphs.ChevronDown,
+                            contentDescription = "切换币种",
+                            tint = if (isForeignCurrency) colors.archive.accentSmallText else colors.textMuted,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = if (inputAmountString == FormatUtils.AmountInput.EMPTY) "0.00" else inputAmountString,
+                        text = if (inputAmountString == FormatUtils.AmountInput.EMPTY) {
+                            if (currencyInfo.decimals == 0) "0" else "0.00"
+                        } else {
+                            inputAmountString
+                        },
                         style = com.looseleaf.app.theme.ArchiveTextStyles.amountHero.copy(fontSize = 48.sp),
                         color = if (isAmountEmpty) colors.textMuted.copy(alpha = 0.6f) else colors.textPrimary,
                         maxLines = 1,
@@ -468,6 +523,36 @@ internal fun QuickRecordSheet(
                         .background(if (isAmountEmpty) colors.borderSubtle else amountTint.copy(alpha = 0.55f))
                 )
 
+                if (isForeignCurrency) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(com.looseleaf.app.theme.ArchiveShapes.md)
+                            .background(colors.surfaceElevated)
+                            .clickable(role = Role.Button) { showRateEditor = true }
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val cnyPreview = if (submitCents > 0L) FormatUtils.formatMoney(effectiveCnyCents) else "¥0.00"
+                        Text(
+                            text = "1 $selectedCurrency = ${CurrencyCatalog.formatRate(effectiveRate)} CNY · 折合 $cnyPreview",
+                            style = com.looseleaf.app.theme.ArchiveTextStyles.meta,
+                            color = colors.textSecondary,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "改实扣/汇率",
+                            style = com.looseleaf.app.theme.ArchiveTextStyles.meta,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.archive.accentSmallText
+                        )
+                    }
+                }
+
                 // 语义识别提示（RG-27）：金额还没敲时，明确告诉用户备注里那串数字会被采纳
                 val activeParsed = if (useParsedNote) parsedNote else null
                 if (activeParsed != null) {
@@ -487,8 +572,13 @@ internal fun QuickRecordSheet(
                                 .background(colors.accent)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
+                        val parsedDisplay = if (isForeignCurrency) {
+                            CurrencyCatalog.formatAmount(activeParsed.amountCents, selectedCurrency)
+                        } else {
+                            FormatUtils.formatMoney(activeParsed.amountCents)
+                        }
                         Text(
-                            text = "识别到 ${FormatUtils.formatMoney(activeParsed.amountCents)} · ${activeParsed.category}",
+                            text = "识别到 $parsedDisplay · ${activeParsed.category}",
                             style = com.looseleaf.app.theme.ArchiveTextStyles.label,
                             color = colors.archive.accentSmallText,
                             modifier = Modifier.weight(1f)
@@ -501,8 +591,8 @@ internal fun QuickRecordSheet(
                     }
                 }
 
-                // 付款方式：一次付清 / 分期付款（仅支出）
-                if (selectedType == "expense") {
+                // 付款方式：一次付清 / 分期付款（仅人民币支出）
+                if (selectedType == "expense" && !isForeignCurrency) {
                     Spacer(modifier = Modifier.height(14.dp))
                     InstallmentConfigSection(
                         periodsText = periodsText,
@@ -754,6 +844,36 @@ internal fun QuickRecordSheet(
                 }
             }
         }
+    }
+
+    if (showCurrencyPicker) {
+        CurrencyPickerSheet(
+            selectedCurrency = selectedCurrency,
+            exchangeRates = exchangeRates,
+            onSelect = { newCode ->
+                if (newCode != selectedCurrency) {
+                    selectedCurrency = newCode
+                    customRateOverride = null
+                    customCnyOverrideCents = null
+                }
+            },
+            onDismiss = { showCurrencyPicker = false }
+        )
+    }
+
+    if (showRateEditor && isForeignCurrency) {
+        CurrencyRateEditorSheet(
+            currencyCode = selectedCurrency,
+            originalAmountMinor = submitCents,
+            initialCnyCents = effectiveCnyCents,
+            initialRate = effectiveRate,
+            referenceRate = referenceRate,
+            onApply = { cnyCents, rate ->
+                customRateOverride = rate
+                customCnyOverrideCents = if (submitCents > 0L) cnyCents else null
+            },
+            onDismiss = { showRateEditor = false }
+        )
     }
 }
 

@@ -92,6 +92,7 @@ class LedgerSmsReceiver : BroadcastReceiver() {
                         incomeCategoryKeywords = incomeKeywords,
                         learnedExpenseRules = learnedExpense,
                         learnedIncomeRules = learnedIncome,
+                        exchangeRates = snapshot.exchangeRates,
                         nowMs = nowMs,
                         onCreate = { req -> LedgerRepository.createTransactionOptimistic(req) },
                         onEnrich = { localId, req -> LedgerRepository.updateTransactionOptimistic(-localId, req) }

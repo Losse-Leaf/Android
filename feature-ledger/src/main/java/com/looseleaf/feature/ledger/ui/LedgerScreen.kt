@@ -44,6 +44,7 @@ import com.looseleaf.app.theme.ArchiveFontFamilies
 import com.looseleaf.app.theme.ArchiveLines
 import com.looseleaf.app.theme.ArchiveShapes
 import com.looseleaf.app.ui.components.*
+import com.looseleaf.app.utils.CurrencyCatalog
 import com.looseleaf.app.utils.FormatUtils
 import com.looseleaf.core.R
 import com.looseleaf.feature.ledger.data.LedgerRepository
@@ -534,11 +535,20 @@ fun LedgerScreen(
                                 color = colors.textPrimary
                             )
                             val itemIsIncome = isIncomeTransaction(item)
-                            Text(
-                                text = (if (itemIsIncome) "+" else "-") + FormatUtils.formatMoney(item.amount),
-                                fontFamily = ArchiveFontFamilies.MonoScale,
-                                color = if (itemIsIncome) colors.income else colors.expense
-                            )
+                            Column(horizontalAlignment = Alignment.End) {
+                                Text(
+                                    text = (if (itemIsIncome) "+" else "-") + FormatUtils.formatMoney(item.amount),
+                                    fontFamily = ArchiveFontFamilies.MonoScale,
+                                    color = if (itemIsIncome) colors.income else colors.expense
+                                )
+                                if (CurrencyCatalog.isForeign(item.currency) && item.originalAmount > 0L) {
+                                    Text(
+                                        text = CurrencyCatalog.formatAmount(item.originalAmount, item.currency),
+                                        style = LedgerTheme.typography.caption,
+                                        color = colors.textMuted
+                                    )
+                                }
+                            }
                         }
                         ArchiveDivider()
                     }
@@ -557,6 +567,7 @@ fun LedgerScreen(
             creditChannels = creditChannels,
             expenseCategoryOptions = ledgerSnapshot.expenseCategoryOptions,
             incomeCategoryOptions = ledgerSnapshot.incomeCategoryOptions,
+            exchangeRates = ledgerSnapshot.exchangeRates,
             onTransactionCreated = {
                 showQuickRecordSheet = false
                 refreshAllData()
@@ -574,6 +585,7 @@ fun LedgerScreen(
             creditChannels = creditChannels,
             expenseCategoryOptions = ledgerSnapshot.expenseCategoryOptions,
             incomeCategoryOptions = ledgerSnapshot.incomeCategoryOptions,
+            exchangeRates = ledgerSnapshot.exchangeRates,
             onDismiss = { editingTransaction = null },
             onSaved = { refreshAllData() },
             onRequestDeleteRepayConfirm = { showDeleteTxRepayConfirm = it },

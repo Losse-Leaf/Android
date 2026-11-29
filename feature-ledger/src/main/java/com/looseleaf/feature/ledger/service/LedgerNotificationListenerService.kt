@@ -9,6 +9,7 @@ import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
 import com.looseleaf.app.model.CreateTransactionRequest
+import com.looseleaf.app.utils.CurrencyCatalog
 import com.looseleaf.feature.ledger.data.LedgerRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -187,6 +188,7 @@ class LedgerNotificationListenerService : NotificationListenerService() {
                         incomeCategoryKeywords = incomeKeywords,
                         learnedExpenseRules = learnedExpense,
                         learnedIncomeRules = learnedIncome,
+                        exchangeRates = snapshot.exchangeRates,
                         nowMs = nowMs,
                         onCreate = { req -> LedgerRepository.createTransactionOptimistic(req) },
                         onEnrich = { localId, req -> LedgerRepository.updateTransactionOptimistic(-localId, req) }
@@ -273,6 +275,7 @@ class LedgerNotificationListenerService : NotificationListenerService() {
             incomeCategoryKeywords: Map<String, List<String>> = emptyMap(),
             learnedExpenseRules: Map<String, String> = emptyMap(),
             learnedIncomeRules: Map<String, String> = emptyMap(),
+            exchangeRates: Map<String, Double> = CurrencyCatalog.DEFAULT_RATES_TO_CNY,
             nowMs: Long = System.currentTimeMillis(),
             onCreate: suspend (CreateTransactionRequest) -> Long,
             onEnrich: suspend (Long, CreateTransactionRequest) -> Boolean
@@ -285,7 +288,8 @@ class LedgerNotificationListenerService : NotificationListenerService() {
                 expenseCategoryKeywords = expenseCategoryKeywords,
                 incomeCategoryKeywords = incomeCategoryKeywords,
                 learnedExpenseRules = learnedExpenseRules,
-                learnedIncomeRules = learnedIncomeRules
+                learnedIncomeRules = learnedIncomeRules,
+                exchangeRates = exchangeRates
             ) ?: return null
             val targetCategories = if (bill.request.type == "income") incomeCategories else expenseCategories
             return processParsedBill(
@@ -327,6 +331,11 @@ class LedgerNotificationListenerService : NotificationListenerService() {
                 else -> sourceLabelForPackage(pkg)
             }
             val amountYuan = "%.2f".format(bill.request.amount / 100.0)
+            val amountSummary = if (CurrencyCatalog.isForeign(bill.request.currency) && (bill.request.originalAmount ?: 0L) > 0L) {
+                "${CurrencyCatalog.formatAmount(bill.request.originalAmount ?: 0L, bill.request.currency)} ≈ ¥$amountYuan"
+            } else {
+                "¥$amountYuan"
+            }
             val directionLabel = if (bill.request.type == "income") "收入" else "支出"
             val reasonSuffix = bill.categoryReason.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
 
@@ -345,7 +354,7 @@ class LedgerNotificationListenerService : NotificationListenerService() {
                     AutoLedgerDiagnostics.record(
                         source = sourceLabel,
                         outcome = "已自动记账",
-                        rawDetail = "${bill.request.title} · $directionLabel ¥$amountYuan [${bill.request.category}$reasonSuffix]",
+                        rawDetail = "${bill.request.title} · $directionLabel $amountSummary [${bill.request.category}$reasonSuffix]",
                         isRecorded = true,
                         nowMs = nowMs
                     )
@@ -361,7 +370,7 @@ class LedgerNotificationListenerService : NotificationListenerService() {
                     }
                     Log.i(
                         TAG,
-                        "自动记账成功: ${bill.request.title} [${bill.request.type}/${bill.request.category}] - ${amountYuan}元"
+                        "自动记账成功: ${bill.request.title} [${bill.request.type}/${bill.request.category}] - $amountSummary"
                     )
                 }
 
@@ -380,7 +389,7 @@ class LedgerNotificationListenerService : NotificationListenerService() {
                         AutoLedgerDiagnostics.record(
                             source = sourceLabel,
                             outcome = "跨端合并补全",
-                            rawDetail = "${bill.request.title} · $directionLabel ¥$amountYuan [${bill.request.category}$reasonSuffix]",
+                            rawDetail = "${bill.request.title} · $directionLabel $amountSummary [${bill.request.category}$reasonSuffix]",
                             isRecorded = true,
                             nowMs = nowMs
                         )

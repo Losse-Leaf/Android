@@ -7,8 +7,10 @@ import com.looseleaf.app.data.api.APIException
 import com.looseleaf.app.data.api.ResponseMeta
 import com.looseleaf.app.data.security.CredentialStore
 import com.looseleaf.app.model.*
+import com.looseleaf.app.utils.CurrencyCatalog
 import com.looseleaf.app.utils.FormatUtils
 import com.looseleaf.app.utils.TransactionCategorizer
+import kotlin.math.abs
 import com.looseleaf.feature.ledger.service.AutoLedgerCategoryMemory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -62,7 +64,9 @@ internal data class LedgerSnapshot(
     val creditChannels: List<CreditChannel> = emptyList(),
     val installmentPlans: List<InstallmentPlanItemSummary> = emptyList(),
     val installmentSummary: InstallmentSummary? = null,
-    val upcomingInstallmentItems: List<UpcomingInstallmentItem> = emptyList()
+    val upcomingInstallmentItems: List<UpcomingInstallmentItem> = emptyList(),
+    val exchangeRates: Map<String, Double> = CurrencyCatalog.DEFAULT_RATES_TO_CNY,
+    val exchangeRatesUpdatedAt: String? = null
 ) {
     fun categoryKeywordsForType(type: String): Map<String, List<String>> {
         val opts = if (type == "income") incomeCategoryOptions else expenseCategoryOptions
@@ -135,6 +139,7 @@ internal object LedgerRepository {
             customCredentialStore = credentialStore
             customApiClient = apiClient
             restoreCachedCategoriesFromPrefs()
+            restoreCachedExchangeRatesFromPrefs()
         }
         repoScope.launch {
             runCatching {
@@ -165,6 +170,7 @@ internal object LedgerRepository {
             if (appContext == null) {
                 appContext = context.applicationContext
                 restoreCachedCategoriesFromPrefs()
+                restoreCachedExchangeRatesFromPrefs()
             }
         }
     }
@@ -259,6 +265,40 @@ internal object LedgerRepository {
         if (persist) {
             saveCachedCategoriesToPrefs(expenseOpts + incomeOpts + allCats.filter { it.scope == "payment" }, expense, income, payments)
         }
+    }
+
+    private fun restoreCachedExchangeRatesFromPrefs() {
+        val prefs = getSyncPrefs() ?: return
+        val hash = getBaseUrlHash()
+        val rawRates = prefs.getString("cached_exchange_rates_v1_$hash", null) ?: return
+        val parsed = runCatching { json.decodeFromString<Map<String, Double>>(rawRates) }.getOrNull() ?: return
+        if (parsed.isEmpty()) return
+        val merged = CurrencyCatalog.DEFAULT_RATES_TO_CNY.toMutableMap()
+        parsed.forEach { (k, v) ->
+            val code = CurrencyCatalog.normalizeCode(k)
+            if (v.isFinite() && v > 0.0) {
+                merged[code] = v
+            }
+        }
+        merged["CNY"] = 1.0
+        val updatedAt = prefs.getString("cached_exchange_rates_updated_v1_$hash", null)
+        _snapshot.update { it.copy(exchangeRates = merged, exchangeRatesUpdatedAt = updatedAt) }
+    }
+
+    private fun saveCachedExchangeRatesToPrefs(rates: Map<String, Double>, updatedAt: String?) {
+        val prefs = getSyncPrefs() ?: return
+        val hash = getBaseUrlHash()
+        prefs.edit().apply {
+            putString("cached_exchange_rates_v1_$hash", json.encodeToString(rates))
+            if (!updatedAt.isNullOrBlank()) {
+                putString("cached_exchange_rates_updated_v1_$hash", updatedAt)
+            }
+        }.apply()
+    }
+
+    internal fun rateToCny(currencyCode: String): Double {
+        val norm = CurrencyCatalog.normalizeCode(currencyCode)
+        return _snapshot.value.exchangeRates[norm] ?: CurrencyCatalog.defaultRateToCny(norm)
     }
 
     internal fun currentCategoriesForType(type: String): List<String> {
@@ -399,8 +439,22 @@ internal object LedgerRepository {
         val nowIso = Instant.now().toString()
 
         db.withTransaction {
+            val normCurrency = CurrencyCatalog.normalizeCode(enqueuedReq.currency)
+            val resolvedOriginal = (enqueuedReq.originalAmount ?: 0L).let {
+                if (it > 0L) it else enqueuedReq.amount
+            }
+            val reqRate = enqueuedReq.exchangeRate
+            val resolvedRate = when {
+                normCurrency == "CNY" -> 1.0
+                reqRate != null && reqRate > 0.0 -> reqRate
+                resolvedOriginal > 0L && enqueuedReq.amount > 0L -> CurrencyCatalog.computeRate(enqueuedReq.amount, resolvedOriginal)
+                else -> rateToCny(normCurrency)
+            }
             val txEntity = CachedTransactionEntity(
                 amount = enqueuedReq.amount,
+                currency = normCurrency,
+                originalAmount = resolvedOriginal,
+                exchangeRate = resolvedRate,
                 type = enqueuedReq.type,
                 category = enqueuedReq.category,
                 title = enqueuedReq.title,
@@ -475,8 +529,31 @@ internal object LedgerRepository {
                 existingCreateEvent != null
 
             val normalizedOccurredAt = FormatUtils.normalizeBeijingIsoOrRaw(req.occurredAt)
+            val targetCurrency = if (req.currency != null) {
+                CurrencyCatalog.normalizeCode(req.currency)
+            } else {
+                CurrencyCatalog.normalizeCode(entity.currency)
+            }
+            val reqOrig = req.originalAmount
+            val targetOriginal: Long = when {
+                targetCurrency == "CNY" -> req.amount
+                reqOrig != null && reqOrig > 0L -> reqOrig
+                entity.originalAmount > 0L -> entity.originalAmount
+                else -> req.amount
+            }
+            val reqRate = req.exchangeRate
+            val targetRate: Double = when {
+                targetCurrency == "CNY" -> 1.0
+                reqRate != null && reqRate > 0.0 -> reqRate
+                targetOriginal > 0L && req.amount > 0L -> CurrencyCatalog.computeRate(req.amount, targetOriginal)
+                entity.exchangeRate > 0.0 -> entity.exchangeRate
+                else -> rateToCny(targetCurrency)
+            }
             val updatedEntity = entity.copy(
                 amount = req.amount,
+                currency = targetCurrency,
+                originalAmount = targetOriginal,
+                exchangeRate = targetRate,
                 type = req.type,
                 category = req.category,
                 title = req.title,
@@ -523,6 +600,9 @@ internal object LedgerRepository {
                     val mergedReq = if (existingReq != null) {
                         existingReq.copy(
                             amount = req.amount,
+                            currency = targetCurrency,
+                            originalAmount = targetOriginal,
+                            exchangeRate = targetRate,
                             type = req.type,
                             category = req.category,
                             title = req.title,
@@ -985,6 +1065,13 @@ internal object LedgerRepository {
      */
     internal fun transactionsHaveSameContent(local: Transaction, remote: Transaction): Boolean {
         if (local.amount != remote.amount) return false
+        val localCurrency = CurrencyCatalog.normalizeCode(local.currency)
+        val remoteCurrency = CurrencyCatalog.normalizeCode(remote.currency)
+        if (localCurrency != remoteCurrency) return false
+        val localOrig = if (local.originalAmount > 0L) local.originalAmount else if (localCurrency == "CNY") local.amount else 0L
+        val remoteOrig = if (remote.originalAmount > 0L) remote.originalAmount else if (remoteCurrency == "CNY") remote.amount else 0L
+        if (localOrig != remoteOrig) return false
+        if (localCurrency != "CNY" && abs(local.exchangeRate - remote.exchangeRate) > 1e-5) return false
         if (normalizedText(local.type)?.lowercase() != normalizedText(remote.type)?.lowercase()) return false
         if (normalizedText(local.category) != normalizedText(remote.category)) return false
         if (normalizedText(local.title) != normalizedText(remote.title)) return false
@@ -1529,6 +1616,7 @@ internal object LedgerRepository {
         fetchSummary = { apiClient.fetchInstallmentSummary() },
         fetchUpcoming = { apiClient.fetchUpcomingInstallmentItems() },
         fetchCategoryRules = { apiClient.fetchCategoryRules() },
+        fetchExchangeRates = { apiClient.fetchExchangeRates() },
         force = force
     )
 
@@ -1539,6 +1627,7 @@ internal object LedgerRepository {
         fetchSummary: (suspend () -> InstallmentSummary)? = null,
         fetchUpcoming: (suspend () -> List<UpcomingInstallmentItem>)? = null,
         fetchCategoryRules: (suspend () -> List<CategoryRule>)? = null,
+        fetchExchangeRates: (suspend () -> ExchangeRatesResponse)? = null,
         force: Boolean = false
     ) = withContext(Dispatchers.IO) {
         if (initialized && !force) {
@@ -1552,6 +1641,7 @@ internal object LedgerRepository {
             val summaryDeferred = async { if (fetchSummary != null) runCatching { fetchSummary() } else null }
             val upcomingDeferred = async { if (fetchUpcoming != null) runCatching { fetchUpcoming() } else null }
             val rulesDeferred = async { if (fetchCategoryRules != null) runCatching { fetchCategoryRules() } else null }
+            val ratesDeferred = async { if (fetchExchangeRates != null) runCatching { fetchExchangeRates() } else null }
 
             val categoriesResult = categoriesDeferred.await()
             categoriesResult.getOrNull()?.let { allCats ->
@@ -1577,6 +1667,26 @@ internal object LedgerRepository {
 
             rulesDeferred.await()?.getOrNull()?.let { rules ->
                 AutoLedgerCategoryMemory.mergeRemoteRules(appContext, rules)
+            }
+
+            ratesDeferred.await()?.getOrNull()?.let { ratesResp ->
+                if (ratesResp.rates.isNotEmpty()) {
+                    val merged = CurrencyCatalog.DEFAULT_RATES_TO_CNY.toMutableMap()
+                    ratesResp.rates.forEach { (k, v) ->
+                        val code = CurrencyCatalog.normalizeCode(k)
+                        if (v.isFinite() && v > 0.0) {
+                            merged[code] = v
+                        }
+                    }
+                    merged["CNY"] = 1.0
+                    _snapshot.update {
+                        it.copy(
+                            exchangeRates = merged,
+                            exchangeRatesUpdatedAt = ratesResp.updatedAt ?: it.exchangeRatesUpdatedAt
+                        )
+                    }
+                    saveCachedExchangeRatesToPrefs(merged, ratesResp.updatedAt)
+                }
             }
 
             if (categoriesResult.isSuccess) initialized = true

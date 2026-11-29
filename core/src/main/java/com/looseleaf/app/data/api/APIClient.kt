@@ -475,6 +475,11 @@ class APIClient private constructor(private val context: Context) {
         executeEnvelopeRequest<DeleteResponse>("/api/v1/transactions/$id", "DELETE", queryParams = params)
     }
 
+    suspend fun fetchExchangeRates(refresh: Boolean = false): ExchangeRatesResponse {
+        val params = if (refresh) mapOf("refresh" to "true") else null
+        return executeEnvelopeRequest("/api/v1/exchange-rates", "GET", queryParams = params)
+    }
+
     suspend fun fetchCreditChannels(): List<CreditChannel> {
         return executeEnvelopeRequest("/api/v1/credit-channels", "GET")
     }

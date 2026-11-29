@@ -11,6 +11,7 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.looseleaf.app.utils.CategorizationConfidence
+import com.looseleaf.app.utils.CurrencyCatalog
 import com.looseleaf.app.utils.FormatUtils
 import com.looseleaf.core.R as CoreR
 
@@ -48,7 +49,12 @@ internal object AutoLedgerFeedbackNotifier {
             ensureChannel(nm)
 
             val notifId = notificationIdFor(localId)
-            val amountStr = FormatUtils.centsToYuanString(bill.request.amount, includeSymbol = true)
+            val amountStr = if (CurrencyCatalog.isForeign(bill.request.currency) && (bill.request.originalAmount ?: 0L) > 0L) {
+                val origFormatted = CurrencyCatalog.formatAmount(bill.request.originalAmount ?: 0L, bill.request.currency)
+                "$origFormatted (≈${FormatUtils.centsToYuanString(bill.request.amount, includeSymbol = true)})"
+            } else {
+                FormatUtils.centsToYuanString(bill.request.amount, includeSymbol = true)
+            }
             val isUnclassified = bill.categoryConfidence == CategorizationConfidence.LOW &&
                 (bill.request.category == "其他" || bill.request.category == "其他收入")
             val catBadge = if (isUnclassified) "待归类" else bill.request.category

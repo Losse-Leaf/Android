@@ -2,6 +2,7 @@ package com.looseleaf.feature.ledger.service
 
 import com.looseleaf.app.model.CreateTransactionRequest
 import com.looseleaf.app.utils.CategorizationInput
+import com.looseleaf.app.utils.CurrencyCatalog
 import com.looseleaf.app.utils.FormatUtils
 import com.looseleaf.app.utils.TransactionCategorizer
 import java.time.LocalDateTime
@@ -123,9 +124,9 @@ internal object AutoLedgerParser {
         """[（(]\s*(?:含|已用|使用|其中|已|本次)?[^（）()]{0,28}(?:红包|立减|优惠|抵扣|积分|满减)[^（）()]{0,20}[）)]"""
     )
 
-    // 剥离真实银行动账短信末尾带数字的余额/可用额度后缀（不剥离「余额不足」）
+    // 剥离真实银行动账短信末尾带数字的余额/可用额度后缀（含外币余额，不剥离「余额不足」）
     private val TRAILING_BALANCE_CLAUSE_REGEX = Regex(
-        """[，,。；;]?\s*(?:当前|账户|活期|卡内|剩余|可用|交易后)?(?:余额|可用额度|信用额度)\s*(?:为|人民币|RMB|CNY|¥|￥|:|：|\s)*[0-9,]+(?:\.[0-9]{1,2})?\s*元?"""
+        """[，,。；;]?\s*(?:当前|账户|活期|卡内|剩余|可用|交易后)?(?:余额|可用额度|信用额度)\s*(?:为|人民币|RMB|CNY|USD|HKD|JPY|EUR|GBP|SGD|AUD|TWD|KRW|CAD|MOP|THB|MYR|CHF|NZD|MOP\$|HK\$|US\$|JP¥|NT\$|NZ\$|S\$|A\$|C\$|¥|￥|\$|€|£|₩|฿|:|：|\s)*[0-9,]+(?:\.[0-9]{1,2})?\s*(?:元|美元|美金|港币|港元|日元|日圆|欧元|英镑|新币|澳元|新台币|韩元|加元|澳门元|泰铢|林吉特|瑞郎)?"""
     )
 
     // 无论原文还是清洗后，只要出现即立刻拦截的硬性非成交关键词（精确短语，避免裸「本周/本月」误伤真实单笔付款）
@@ -327,13 +328,105 @@ internal object AutoLedgerParser {
 
     // 商户/收款对象抽取正则（按精准度排序）
     private val MERCHANT_PATTERNS = listOf(
-        Pattern.compile("""(?:你已向|您已向|已向|向)\s*([^，。！？；：\n¥￥]{1,24}?)\s*(?:付款|支付|转账|消费)"""),
-        Pattern.compile("""(?:付款给|支付给|转账给|转给)\s*([^，。！？；：\n¥￥]{1,24}?)(?:[\s，。！？；：¥￥]|$)"""),
-        Pattern.compile("""(?:收款方|收款商户|交易商户|消费商户|对方户名|收款人|商户|商家|交易对方|付款方)\s*[:：]\s*([^，。！？；：\n¥￥]{1,24})"""),
-        Pattern.compile("""(?:财付通|支付宝|微信支付|美团支付|抖音支付|网联|云闪付)[-—]\s*([^，。！？；：\n()（）¥￥\d]{2,20}?)(?:支出|消费|付款|支付|扣款|扣费|转出|转入|人民币|RMB|CNY|[，。！？；：\n()（）¥￥\d]|$)"""),
-        Pattern.compile("""(?:来自)\s*([^，。！？；：\n¥￥]{2,20}?)\s*(?:的)?(?:转账|汇款|收款|退款)"""),
-        Pattern.compile("""(?:在)\s*([^，。！？；：\n¥￥]{2,18}?)\s*(?:快捷支付|刷卡消费|消费|付款|支付)""")
+        Pattern.compile("""(?:你已向|您已向|已向|向)\s*([^，。！？；：\n¥￥$€£₩]{1,24}?)\s*(?:付款|支付|转账|消费)"""),
+        Pattern.compile("""(?:付款给|支付给|转账给|转给)\s*([^，。！？；：\n¥￥$€£₩]{1,24}?)(?:[\s，。！？；：¥￥$€£₩]|$)"""),
+        Pattern.compile("""(?:收款方|收款商户|交易商户|消费商户|对方户名|收款人|商户|商家|交易对方|付款方)\s*[:：]\s*([^，。！？；：\n¥￥$€£₩]{1,24})"""),
+        Pattern.compile("""(?:财付通|支付宝|微信支付|美团支付|抖音支付|网联|云闪付)[-—]\s*([^，。！？；：\n()（）¥￥$€£₩\d]{2,20}?)(?:支出|消费|付款|支付|扣款|扣费|转出|转入|人民币|RMB|CNY|USD|HKD|JPY|EUR|GBP|[，。！？；：\n()（）¥￥$€£₩\d]|$)"""),
+        Pattern.compile("""(?:来自)\s*([^，。！？；：\n¥￥$€£₩]{2,20}?)\s*(?:的)?(?:转账|汇款|收款|退款)"""),
+        Pattern.compile("""(?:在)\s*([^，。！？；：\n¥￥$€£₩]{2,18}?)\s*(?:快捷支付|刷卡消费|消费|付款|支付)""")
     )
+
+    private val FOREIGN_TOKEN_CODE_MAP = mapOf(
+        "USD" to "USD", "US$" to "USD", "$" to "USD", "美元" to "USD", "美金" to "USD",
+        "HKD" to "HKD", "HK$" to "HKD", "港币" to "HKD", "港元" to "HKD",
+        "JPY" to "JPY", "JP¥" to "JPY", "日元" to "JPY", "日圆" to "JPY", "円" to "JPY",
+        "EUR" to "EUR", "€" to "EUR", "欧元" to "EUR",
+        "GBP" to "GBP", "£" to "GBP", "英镑" to "GBP",
+        "SGD" to "SGD", "S$" to "SGD", "新币" to "SGD", "新加坡元" to "SGD", "新元" to "SGD",
+        "AUD" to "AUD", "A$" to "AUD", "澳元" to "AUD",
+        "TWD" to "TWD", "NT$" to "TWD", "新台币" to "TWD", "台币" to "TWD",
+        "KRW" to "KRW", "₩" to "KRW", "韩元" to "KRW",
+        "CAD" to "CAD", "C$" to "CAD", "加元" to "CAD",
+        "MOP" to "MOP", "MOP$" to "MOP", "澳门元" to "MOP",
+        "THB" to "THB", "฿" to "THB", "泰铢" to "THB",
+        "MYR" to "MYR", "RM" to "MYR", "林吉特" to "MYR", "马币" to "MYR",
+        "CHF" to "CHF", "瑞郎" to "CHF",
+        "NZD" to "NZD", "NZ$" to "NZD", "纽元" to "NZD"
+    )
+
+    private val FOREIGN_SIGNAL_KEYWORDS = listOf(
+        "USD", "HKD", "JPY", "EUR", "GBP", "SGD", "AUD", "TWD", "KRW", "CAD", "MOP", "THB", "MYR", "CHF", "NZD",
+        "US$", "HK$", "JP¥", "NT$", "MOP$", "$", "€", "£", "₩", "฿",
+        "美元", "美金", "港币", "港元", "日元", "日圆", "円", "欧元", "英镑", "新币", "新加坡元",
+        "澳元", "新台币", "台币", "韩元", "加元", "澳门元", "泰铢", "林吉特", "马币", "瑞郎", "纽元"
+    )
+
+    // 外币前缀金额匹配（严格按长词优先；裸 ¥/￥ 不在此列，保持默认 CNY）
+    private val FOREIGN_PREFIX_REGEX = Regex(
+        """(?:MOP\$|HK\$|US\$|JP¥|NT\$|NZ\$|S\$|A\$|C\$|(?<![A-Za-z])(?:USD|HKD|JPY|EUR|GBP|SGD|AUD|TWD|KRW|CAD|MOP|THB|MYR|CHF|NZD|RM)(?![A-Za-z])|美元|美金|港币|港元|日元|日圆|欧元|英镑|新加坡元|新元|新币|澳元|新台币|台币|韩元|加元|澳门元|泰铢|林吉特|马币|瑞郎|纽元|\$|€|£|₩|฿)\s*($AMOUNT_NUM)(?![\d.])"""
+    )
+    private val FOREIGN_SUFFIX_REGEX = Regex(
+        """($AMOUNT_NUM)(?![\d.])\s*(?:(?<![A-Za-z])(?:USD|HKD|JPY|EUR|GBP|SGD|AUD|TWD|KRW|CAD|MOP|THB|MYR|CHF|NZD)(?![A-Za-z])|美元|美金|港币|港元|日元|日圆|円|欧元|英镑|新加坡元|新元|新币|澳元|新台币|台币|韩元|加元|澳门元|泰铢|林吉特|马币|瑞郎|纽元)"""
+    )
+    private val EXPLICIT_CNY_AMOUNT_REGEX = Regex(
+        """(?:(?:人民币|RMB|CNY|(?<!JP)[¥￥])\s*($AMOUNT_NUM)(?![\d.])\s*[元块]?|($AMOUNT_NUM)(?![\d.])\s*[元块])"""
+    )
+
+    internal data class ForeignMoneyHit(
+        val currency: String,
+        val originalMinor: Long,
+        val rawNumber: String,
+        val range: IntRange
+    )
+
+    internal fun containsForeignCurrencyToken(text: String): Boolean {
+        if (text.isBlank()) return false
+        return FOREIGN_PREFIX_REGEX.containsMatchIn(text) ||
+            FOREIGN_SUFFIX_REGEX.containsMatchIn(text) ||
+            FOREIGN_SIGNAL_KEYWORDS.any { kw ->
+                if (kw.all { it.isLetter() && it.code < 128 }) {
+                    Regex("""(?<![A-Za-z])$kw(?![A-Za-z])""").containsMatchIn(text)
+                } else {
+                    text.contains(kw)
+                }
+            }
+    }
+
+    internal fun extractForeignAmount(text: String): ForeignMoneyHit? {
+        val prefixMatch = FOREIGN_PREFIX_REGEX.find(text)
+        val suffixMatch = FOREIGN_SUFFIX_REGEX.find(text)
+        val chosen = when {
+            prefixMatch == null -> suffixMatch
+            suffixMatch == null -> prefixMatch
+            prefixMatch.range.first <= suffixMatch.range.first -> prefixMatch
+            else -> suffixMatch
+        } ?: return null
+
+        val isPrefix = chosen == prefixMatch
+        val numRaw = chosen.groupValues[1]
+        val minor = parseYuanStringToCents(numRaw) ?: return null
+        val fullSlice = chosen.value
+        val tokenRaw = if (isPrefix) {
+            fullSlice.removeSuffix(numRaw).trim()
+        } else {
+            fullSlice.removePrefix(numRaw).trim()
+        }
+        val code = FOREIGN_TOKEN_CODE_MAP[tokenRaw.uppercase(Locale.ROOT)]
+            ?: FOREIGN_TOKEN_CODE_MAP[tokenRaw]
+            ?: return null
+        return ForeignMoneyHit(
+            currency = code,
+            originalMinor = minor,
+            rawNumber = numRaw,
+            range = chosen.range
+        )
+    }
+
+    internal fun extractExplicitCnyCents(text: String): Long? {
+        val m = EXPLICIT_CNY_AMOUNT_REGEX.find(text) ?: return null
+        val numRaw = m.groupValues[1].ifEmpty { m.groupValues[2] }
+        return parseYuanStringToCents(numRaw)
+    }
 
     // 支付中介/通道词不算具体商户名，避免跨平台去重时把「财付通」和「星巴克」误判为两家不同商户
     private val NON_MERCHANT_LABELS = setOf(
@@ -372,6 +465,7 @@ internal object AutoLedgerParser {
             body.contains("RMB", ignoreCase = true) ||
             body.contains("CNY", ignoreCase = true) ||
             body.contains("金额") ||
+            containsForeignCurrencyToken(body) ||
             SMS_DECIMAL_AMOUNT_REGEX.containsMatchIn(body)
         return hasCurrencyOrAmount
     }
@@ -389,7 +483,7 @@ internal object AutoLedgerParser {
         if (text.contains("动账")) return true
         if (text.contains("支出(") || text.contains("收入(") || text.contains("消费(")) return true
         if (text.contains("交易金额") || text.contains("支出人民币") || text.contains("收入人民币") || text.contains("存入人民币")) return true
-        if (text.contains("完成") && text.contains("交易") && text.contains("人民币")) return true
+        if (text.contains("完成") && text.contains("交易") && (text.contains("人民币") || containsForeignCurrencyToken(text))) return true
         if (Regex("""尾号\*{0,4}\d{0,4}.*(?:支出|收入|消费|扣款|转入|转存|入账|存入|到账)""").containsMatchIn(text)) return true
         return false
     }
@@ -412,7 +506,7 @@ internal object AutoLedgerParser {
     )
 
     fun hasPayableAmountSignal(text: String): Boolean =
-        text.contains("元") || text.contains("￥") || text.contains("¥") || text.contains("人民币")
+        text.contains("元") || text.contains("￥") || text.contains("¥") || text.contains("人民币") || containsForeignCurrencyToken(text)
 
     fun looksLikeGroupedSummary(text: String): Boolean {
         if (Regex("""\[\d+\s*条\]""").containsMatchIn(text)) return true
@@ -531,7 +625,8 @@ internal object AutoLedgerParser {
         expenseCategoryKeywords: Map<String, List<String>> = emptyMap(),
         incomeCategoryKeywords: Map<String, List<String>> = emptyMap(),
         learnedExpenseRules: Map<String, String> = emptyMap(),
-        learnedIncomeRules: Map<String, String> = emptyMap()
+        learnedIncomeRules: Map<String, String> = emptyMap(),
+        exchangeRates: Map<String, Double> = CurrencyCatalog.DEFAULT_RATES_TO_CNY
     ): ParsedAutoLedgerBill? {
         if (isVerificationCodeOrSpam(content)) return null
 
@@ -576,10 +671,46 @@ internal object AutoLedgerParser {
             lowerPkg.contains("com.abc.") ||
             sanitized.contains("95599")
 
-        val matched = matchStructuredBill(sanitized, isAbcBank = isAbcBank) ?: return null
+        val foreignHit = extractForeignAmount(sanitized)
+        val explicitCnyCents = extractExplicitCnyCents(sanitized)
+
+        var matched = matchStructuredBill(sanitized, isAbcBank = isAbcBank)
+        if (matched == null && foreignHit != null) {
+            val idxStart = foreignHit.range.first
+            val prefixChar = if (idxStart > 0) sanitized[idxStart - 1] else ' '
+            val padBefore = if (!prefixChar.isWhitespace() && prefixChar != '+' && prefixChar != '-') " " else ""
+            val proxyText = sanitized.replaceRange(foreignHit.range, "$padBefore${foreignHit.rawNumber}元")
+            matched = matchStructuredBill(proxyText, isAbcBank = isAbcBank)
+        }
+        matched ?: return null
+
         val type = matched.first
-        val amountCents = matched.second
+        val matchedCents = matched.second
         val counterpartyFromTemplate = matched.third
+
+        val currency: String
+        val originalAmount: Long
+        val exchangeRate: Double
+        val amountCents: Long
+
+        if (foreignHit != null && foreignHit.originalMinor > 0L) {
+            currency = foreignHit.currency
+            originalAmount = foreignHit.originalMinor
+            val cnyFromText = explicitCnyCents ?: if (matchedCents != foreignHit.originalMinor) matchedCents else null
+            if (cnyFromText != null && cnyFromText > 0L) {
+                amountCents = cnyFromText
+                exchangeRate = CurrencyCatalog.computeRate(cnyFromText, originalAmount)
+            } else {
+                val rate = exchangeRates[currency] ?: CurrencyCatalog.defaultRateToCny(currency)
+                exchangeRate = CurrencyCatalog.roundRate6(rate)
+                amountCents = CurrencyCatalog.convertToCnyCents(originalAmount, exchangeRate)
+            }
+        } else {
+            currency = "CNY"
+            amountCents = matchedCents
+            originalAmount = matchedCents
+            exchangeRate = 1.0
+        }
 
         if (amountCents <= 0L) return null
 
@@ -647,6 +778,9 @@ internal object AutoLedgerParser {
 
         val request = CreateTransactionRequest(
             amount = amountCents,
+            currency = currency,
+            originalAmount = originalAmount,
+            exchangeRate = exchangeRate,
             type = type,
             category = category,
             title = title,

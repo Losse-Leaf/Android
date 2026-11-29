@@ -14,7 +14,10 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class Transaction(
     val id: Long,
-    val amount: Long, // 单位：分 (4250 -> 42.50元)
+    val amount: Long, // 单位：本位币人民币分 (4250 -> 42.50元)
+    val currency: String = "CNY",
+    @SerialName("original_amount") val originalAmount: Long = 0L,
+    @SerialName("exchange_rate") val exchangeRate: Double = 1.0,
     val type: String = "expense", // "expense" | "income"
     val category: String,
     val title: String,
@@ -45,6 +48,9 @@ data class Transaction(
 @Serializable
 data class CreateTransactionRequest(
     val amount: Long,
+    val currency: String? = null,
+    @SerialName("original_amount") val originalAmount: Long? = null,
+    @SerialName("exchange_rate") val exchangeRate: Double? = null,
     // type 必须始终显式下发：后端 UpdateTransaction 对空 type 按「保持原值」处理，
     // 若按默认值省略，把「收入」改回「支出」时服务端仍保持 income 并触发分类字典 400。
     @EncodeDefault(EncodeDefault.Mode.ALWAYS)
@@ -107,6 +113,14 @@ data class UpsertCategoryRuleRequest(
 data class CategoriesResponse(
     val items: List<CategoryOption> = emptyList(),
     @SerialName("by_scope") val byScope: Map<String, List<String>> = emptyMap()
+)
+
+@Serializable
+data class ExchangeRatesResponse(
+    val base: String = "CNY",
+    val rates: Map<String, Double> = emptyMap(),
+    val source: String? = null,
+    @SerialName("updated_at") val updatedAt: String? = null
 )
 
 @Immutable
