@@ -86,86 +86,87 @@ class LedgerNotificationListenerService : NotificationListenerService() {
         if (sbn == null) return
 
         val appCtx = applicationContext
-        AutoLedgerDiagnostics.attachContext(appCtx)
-        // 能收到任意通知即证明 Binder 已连通，同步自愈状态指示器
-        AutoLedgerListenerStatus.markNotificationAlive(appCtx)
-
-        if (!AutoLedgerListenerStatus.isAutoRecordEnabled(appCtx)) {
-            return
-        }
-
         val pkg = sbn.packageName ?: return
         if (pkg == appCtx.packageName) return
-
         val notification = sbn.notification ?: return
-        val nowMs = System.currentTimeMillis()
-        val allowedPkg = isAllowedPackage(pkg)
-        val isGroupSummary = (notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0
+        val sbnPostTime = sbn.postTime
+        val originalSbnKey = sbn.key.orEmpty()
 
-        if (shouldIgnoreNotification(notification, sbn.postTime, nowMs, allowGroupSummary = true)) {
-            if (allowedPkg &&
-                (notification.flags and Notification.FLAG_ONGOING_EVENT) == 0 &&
-                (notification.flags and Notification.FLAG_FOREGROUND_SERVICE) == 0 &&
-                notification.category != Notification.CATEGORY_PROGRESS
-            ) {
-                val quickPreview = extractCandidateContents(notification).firstOrNull().orEmpty()
-                if (quickPreview.isNotBlank() && AutoLedgerParser.looksLikeLedgerChild(quickPreview)) {
-                    AutoLedgerDiagnostics.record(
-                        source = sourceLabelForPackage(pkg),
-                        outcome = "已忽略（非实时交易通知）",
-                        rawDetail = quickPreview,
-                        isRecorded = false,
-                        nowMs = nowMs
-                    )
+        // 通知正文解析、折叠摘要补全与正则匹配全部卸载到后台线程，避免阻塞 Main Looper。
+        // 通过全局处理互斥锁串行化多平台并发通知、短信广播与前台完成页事件。
+        serviceScope.launch(Dispatchers.Default) {
+            AutoLedgerDiagnostics.attachContext(appCtx)
+            // 能收到任意通知即证明 Binder 已连通，同步自愈状态指示器
+            AutoLedgerListenerStatus.markNotificationAlive(appCtx)
+
+            if (!AutoLedgerListenerStatus.isAutoRecordEnabled(appCtx)) {
+                return@launch
+            }
+
+            val nowMs = System.currentTimeMillis()
+            val allowedPkg = isAllowedPackage(pkg)
+            val isGroupSummary = (notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0
+
+            if (shouldIgnoreNotification(notification, sbnPostTime, nowMs, allowGroupSummary = true)) {
+                if (allowedPkg &&
+                    (notification.flags and Notification.FLAG_ONGOING_EVENT) == 0 &&
+                    (notification.flags and Notification.FLAG_FOREGROUND_SERVICE) == 0 &&
+                    notification.category != Notification.CATEGORY_PROGRESS
+                ) {
+                    val quickPreview = extractCandidateContents(notification).firstOrNull().orEmpty()
+                    if (quickPreview.isNotBlank() && AutoLedgerParser.looksLikeLedgerChild(quickPreview)) {
+                        AutoLedgerDiagnostics.record(
+                            source = sourceLabelForPackage(pkg),
+                            outcome = "已忽略（非实时交易通知）",
+                            rawDetail = quickPreview,
+                            isRecorded = false,
+                            nowMs = nowMs
+                        )
+                    }
+                }
+                return@launch
+            }
+
+            val candidates = LinkedHashSet<String>()
+            val rawCandidates = extractCandidateContents(notification)
+            var effectiveTimestampMs = stableEventTime(sbnPostTime, notification.`when`, nowMs)
+            var adoptedChildKey: String? = null
+
+            val rawCombined = rawCandidates.firstOrNull().orEmpty()
+            val looksGrouped = isGroupSummary || AutoLedgerParser.looksLikeGroupedSummary(rawCombined)
+            val needGroupEnrich = allowedPkg && looksGrouped &&
+                !AutoLedgerParser.hasPayableAmountSignal(rawCombined) &&
+                !AutoLedgerParser.hasBankLedgerSignal(rawCombined)
+            if (needGroupEnrich) {
+                val activeList = runCatching { activeNotifications?.toList().orEmpty() }.getOrDefault(emptyList())
+                val enriched = enrichFromGroupChildren(
+                    summary = sbn,
+                    active = activeList,
+                    nowMs = nowMs
+                )
+                if (enriched != null) {
+                    candidates.add(enriched.combinedText)
+                    effectiveTimestampMs = enriched.eventTimeMs
+                    adoptedChildKey = enriched.childKey
                 }
             }
-            return
-        }
+            candidates.addAll(rawCandidates)
+            if (candidates.isEmpty()) return@launch
 
-        val candidates = LinkedHashSet<String>()
-        val rawCandidates = extractCandidateContents(notification)
-        var effectiveTimestampMs = stableEventTime(sbn.postTime, notification.`when`, nowMs)
-        var adoptedChildKey: String? = null
-
-        val rawCombined = rawCandidates.firstOrNull().orEmpty()
-        val looksGrouped = isGroupSummary || AutoLedgerParser.looksLikeGroupedSummary(rawCombined)
-        val needGroupEnrich = allowedPkg && looksGrouped &&
-            !AutoLedgerParser.hasPayableAmountSignal(rawCombined) &&
-            !AutoLedgerParser.hasBankLedgerSignal(rawCombined)
-        if (needGroupEnrich) {
-            val activeList = runCatching { activeNotifications?.toList().orEmpty() }.getOrDefault(emptyList())
-            val enriched = enrichFromGroupChildren(
-                summary = sbn,
-                active = activeList,
-                nowMs = nowMs
-            )
-            if (enriched != null) {
-                candidates.add(enriched.combinedText)
-                effectiveTimestampMs = enriched.eventTimeMs
-                adoptedChildKey = enriched.childKey
+            // 未命中白名单包名时，仅当通知内容明显像银行动账或金融机构短信才放行（覆盖未收录地区银行 / OEM 短信）
+            if (!allowedPkg && candidates.none {
+                    AutoLedgerParser.hasBankLedgerSignal(it) ||
+                        AutoLedgerParser.looksLikeUnlistedBankOrSmsNotification(it)
+                }
+            ) {
+                return@launch
             }
-        }
-        candidates.addAll(rawCandidates)
-        if (candidates.isEmpty()) return
 
-        // 未命中白名单包名时，仅当通知内容明显像银行动账或金融机构短信才放行（覆盖未收录地区银行 / OEM 短信）
-        if (!allowedPkg && candidates.none {
-                AutoLedgerParser.hasBankLedgerSignal(it) ||
-                    AutoLedgerParser.looksLikeUnlistedBankOrSmsNotification(it)
+            if (isGroupSummary && candidates.none { AutoLedgerParser.looksLikeLedgerChild(it) }) {
+                return@launch
             }
-        ) {
-            return
-        }
 
-        if (isGroupSummary && candidates.none { AutoLedgerParser.looksLikeLedgerChild(it) }) {
-            return
-        }
-
-        val sbnKey = adoptedChildKey ?: sbn.key.orEmpty()
-
-        // 通过全局处理互斥锁串行化多平台并发通知、短信广播与前台完成页事件，
-        // 确保先到达者落库并注册跨平台去重槽位后，后到达者才能准确去重或原地补全。
-        serviceScope.launch {
+            val sbnKey = adoptedChildKey ?: originalSbnKey
             try {
                 LedgerRepository.ensureInitialized(appCtx)
                 val snapshot = LedgerRepository.snapshot.value

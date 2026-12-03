@@ -1,5 +1,6 @@
 package com.looseleaf.app.ui.components
 
+import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -22,8 +23,71 @@ import com.looseleaf.app.updater.ReleaseInfo
 import com.looseleaf.app.updater.UpdateChecker
 import androidx.compose.ui.res.stringResource
 import com.looseleaf.app.R
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+
+private data class UpdateDownloadSnapshot(
+    val isDownloading: Boolean = false,
+    val downloadProgress: Float = 0f,
+    val downloadedFile: File? = null
+)
+
+/**
+ * 进程级共享更新下载协调器：保证 StreamScreen 顶部提示条、ArchiveReleaseDialog 与 SettingsHost
+ * 共享同一份下载进度与结果，关闭弹窗或旋转屏幕不丢失任务。
+ */
+private object AppUpdateCoordinator {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val states = ConcurrentHashMap<String, MutableStateFlow<UpdateDownloadSnapshot>>()
+
+    fun flowFor(tagName: String): MutableStateFlow<UpdateDownloadSnapshot> =
+        states.computeIfAbsent(tagName) { MutableStateFlow(UpdateDownloadSnapshot()) }
+
+    fun installApkWithFeedback(context: Context, file: File) {
+        if (!UpdateChecker.installApk(context, file)) {
+            ArchiveToastManager.show(
+                "安装包签名与已装版本不一致，需先做服务端备份再卸载重装",
+                isError = true
+            )
+        }
+    }
+
+    fun startDownload(context: Context, release: ReleaseInfo) {
+        val appContext = context.applicationContext
+        val flow = flowFor(release.tagName)
+        if (flow.value.isDownloading) return
+        flow.value = flow.value.copy(isDownloading = true, downloadProgress = 0f)
+        scope.launch {
+            val res = UpdateChecker.downloadApkStream(
+                context = appContext,
+                apkUrl = release.apkUrl,
+                versionName = release.versionName,
+                expectedSha256 = release.apkSha256
+            ) { p, _, _ ->
+                flow.value = flow.value.copy(downloadProgress = p)
+            }
+            withContext(Dispatchers.Main.immediate) {
+                res.onSuccess { file ->
+                    flow.value = UpdateDownloadSnapshot(
+                        isDownloading = false,
+                        downloadProgress = 1f,
+                        downloadedFile = file
+                    )
+                    installApkWithFeedback(context, file)
+                }.onFailure { err ->
+                    flow.value = flow.value.copy(isDownloading = false)
+                    ArchiveToastManager.show("下载失败: ${err.message}", isError = true)
+                }
+            }
+        }
+    }
+}
 
 /**
  * 散页自研新版发布笺纸对话框 (ArchiveReleaseDialog)
@@ -34,6 +98,7 @@ fun ArchiveReleaseDialog(
     release: ReleaseInfo,
     isDownloading: Boolean = false,
     downloadProgress: Float? = null,
+    isReadyToInstall: Boolean = false,
     onDismiss: () -> Unit,
     onDownloadAndInstall: () -> Unit
 ) {
@@ -166,7 +231,11 @@ fun ArchiveReleaseDialog(
                     )
                     Spacer(modifier = Modifier.width(4.dp))
                     ArchiveSheetActionButton(
-                        text = stringResource(R.string.archive_release_dialog_update_now),
+                        text = if (isReadyToInstall) {
+                            stringResource(R.string.stream_screen_install_now)
+                        } else {
+                            stringResource(R.string.archive_release_dialog_update_now)
+                        },
                         onClick = onDownloadAndInstall,
                         enabled = !isDownloading
                     )
@@ -187,50 +256,24 @@ class AppUpdateDownloadState(
 @Composable
 fun rememberAppUpdateController(release: ReleaseInfo): AppUpdateDownloadState {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var downloadProgress by remember(release.tagName) { mutableFloatStateOf(0f) }
-    var isDownloading by remember(release.tagName) { mutableStateOf(false) }
-    var downloadedFile by remember(release.tagName) { mutableStateOf<File?>(null) }
+    val flow = remember(release.tagName) { AppUpdateCoordinator.flowFor(release.tagName) }
+    val snap by flow.collectAsState()
 
-    val installApkWithFeedback: (File) -> Unit = { file ->
-        if (!UpdateChecker.installApk(context, file)) {
-            ArchiveToastManager.show(
-                "安装包签名与已装版本不一致，需先做服务端备份再卸载重装",
-                isError = true
-            )
-        }
-    }
-
-    return AppUpdateDownloadState(
-        isDownloading = isDownloading,
-        downloadProgress = downloadProgress,
-        downloadedFile = downloadedFile,
-        startDownloadAndInstall = {
-            if (!isDownloading) {
-                scope.launch {
-                    isDownloading = true
-                    val res = UpdateChecker.downloadApkStream(
-                        context = context,
-                        apkUrl = release.apkUrl,
-                        versionName = release.versionName,
-                        expectedSha256 = release.apkSha256
-                    ) { p, _, _ ->
-                        downloadProgress = p
-                    }
-                    isDownloading = false
-                    res.onSuccess { f ->
-                        downloadedFile = f
-                        installApkWithFeedback(f)
-                    }.onFailure { err ->
-                        ArchiveToastManager.show("下载失败: ${err.message}", isError = true)
-                    }
+    return remember(release.tagName, snap) {
+        AppUpdateDownloadState(
+            isDownloading = snap.isDownloading,
+            downloadProgress = snap.downloadProgress,
+            downloadedFile = snap.downloadedFile,
+            startDownloadAndInstall = {
+                AppUpdateCoordinator.startDownload(context, release)
+            },
+            installDownloaded = {
+                snap.downloadedFile?.let { file ->
+                    AppUpdateCoordinator.installApkWithFeedback(context, file)
                 }
             }
-        },
-        installDownloaded = {
-            downloadedFile?.let(installApkWithFeedback)
-        }
-    )
+        )
+    }
 }
 
 @Composable
@@ -240,13 +283,19 @@ fun AppUpdateDialogHost(
 ) {
     val activeRelease = release ?: return
     val controller = rememberAppUpdateController(activeRelease)
+    val isReady = controller.downloadedFile != null
     ArchiveReleaseDialog(
         release = activeRelease,
         isDownloading = controller.isDownloading,
         downloadProgress = if (controller.isDownloading) controller.downloadProgress else null,
+        isReadyToInstall = isReady,
         onDismiss = {
             if (!controller.isDownloading) onDismiss()
         },
-        onDownloadAndInstall = controller.startDownloadAndInstall
+        onDownloadAndInstall = if (isReady) {
+            controller.installDownloaded
+        } else {
+            controller.startDownloadAndInstall
+        }
     )
 }

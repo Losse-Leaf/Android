@@ -63,6 +63,7 @@ internal data class LedgerSnapshot(
     val paymentMethods: List<String> = DefaultPaymentMethods,
     val expenseCategoryOptions: List<CategoryOption> = DefaultExpenseCategoryOptions,
     val incomeCategoryOptions: List<CategoryOption> = DefaultIncomeCategoryOptions,
+    val paymentCategoryOptions: List<CategoryOption> = emptyList(),
     val creditChannels: List<CreditChannel> = emptyList(),
     val installmentPlans: List<InstallmentPlanItemSummary> = emptyList(),
     val installmentSummary: InstallmentSummary? = null,
@@ -92,7 +93,8 @@ internal data class LedgerDeleteUndoTicket(
 internal data class FlushOutcome(
     val hasPushed: Boolean,
     val hasTransientFailure: Boolean,
-    val isUnauthorized: Boolean = false
+    val isUnauthorized: Boolean = false,
+    val hasPushedInstallment: Boolean = false
 )
 
 /**
@@ -109,6 +111,7 @@ internal object LedgerRepository {
         encodeDefaults = false
     }
     private val syncMutex = Mutex()
+    private val flushMutex = Mutex()
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @Volatile
@@ -263,18 +266,23 @@ internal object LedgerRepository {
             .map { opt -> opt.copy(name = opt.name.trim(), groupName = "") }
         val expense = expenseOpts.map { it.name }
         val income = incomeOpts.map { it.name }
-        val payments = allCats.filter { it.scope == "payment" }.map { it.name.trim() }.filter { it.isNotEmpty() }.distinct()
+        val paymentOpts = allCats
+            .filter { it.scope == "payment" && it.name.isNotBlank() }
+            .distinctBy { it.name.trim() }
+            .map { opt -> opt.copy(name = opt.name.trim(), groupName = "") }
+        val payments = paymentOpts.map { it.name }
         _snapshot.update {
             it.copy(
                 expenseCategories = expense.ifEmpty { DefaultExpenseCategories },
                 incomeCategories = income.ifEmpty { DefaultIncomeCategories },
                 paymentMethods = payments.ifEmpty { DefaultPaymentMethods },
                 expenseCategoryOptions = expenseOpts.ifEmpty { DefaultExpenseCategoryOptions },
-                incomeCategoryOptions = incomeOpts.ifEmpty { DefaultIncomeCategoryOptions }
+                incomeCategoryOptions = incomeOpts.ifEmpty { DefaultIncomeCategoryOptions },
+                paymentCategoryOptions = paymentOpts
             )
         }
         if (persist) {
-            saveCachedCategoriesToPrefs(expenseOpts + incomeOpts + allCats.filter { it.scope == "payment" }, expense, income, payments)
+            saveCachedCategoriesToPrefs(expenseOpts + incomeOpts + paymentOpts, expense, income, payments)
         }
     }
 
@@ -414,6 +422,7 @@ internal object LedgerRepository {
     }
 
     var onScheduleSyncListener: (() -> Unit)? = null
+    var onScheduleDelayedSyncListener: ((Long) -> Unit)? = null
 
     fun scheduleOutboxFlush(delayMs: Long = 0L) {
         appContext ?: return
@@ -425,6 +434,8 @@ internal object LedgerRepository {
                     runCatching { pullLedgerData() }
                     runCatching { onScheduleSyncListener?.invoke() }
                 }
+                // 同时写入 WorkManager 延迟任务，防止 8s 宽限或退避期间进程被杀导致任务丢失
+                runCatching { onScheduleDelayedSyncListener?.invoke(delayMs + 250L) }
             } else {
                 if (immediateFlushJob?.isActive == true) {
                     return
@@ -437,6 +448,14 @@ internal object LedgerRepository {
                 }
             }
         }
+    }
+
+    suspend fun nextPendingDelayMs(context: Context): Long? = withContext(Dispatchers.IO) {
+        val nowIso = Instant.now().toString()
+        val earliest = LedgerDatabase.getInstance(context).outboxDao().getEarliestFuturePendingRetryAt(nowIso)
+            ?: return@withContext null
+        val target = runCatching { Instant.parse(earliest) }.getOrNull() ?: return@withContext 250L
+        (target.toEpochMilli() - System.currentTimeMillis()).coerceAtLeast(250L)
     }
 
     // ──────────────────────────── 流水查询 Flow ────────────────────────────
@@ -900,7 +919,7 @@ internal object LedgerRepository {
                 if (flushOutcome.isUnauthorized) {
                     throw APIException(401, "设备凭据已失效")
                 }
-                if (flushOutcome.hasPushed) {
+                if (flushOutcome.hasPushedInstallment) {
                     if (refreshedMetadata) {
                         refreshInstallments(api)
                     } else {
@@ -1354,9 +1373,10 @@ internal object LedgerRepository {
         updateTransaction: suspend (Long, CreateTransactionRequest) -> Transaction,
         deleteTransaction: suspend (Long) -> Unit,
         fetchCategories: suspend () -> List<CategoryOption>
-    ): FlushOutcome {
+    ): FlushOutcome = flushMutex.withLock {
         val events = db.outboxDao().getAllPendingEvents()
         var hasPushed = false
+        var hasPushedInstallment = false
         var hasTransientFailure = false
         var isUnauthorized = false
         val now = Instant.now()
@@ -1366,6 +1386,7 @@ internal object LedgerRepository {
                 when (event.action) {
                     "CREATE" -> {
                         val req = json.decodeFromString<CreateTransactionRequest>(event.payload)
+                        if (req.isInstallment == true) hasPushedInstallment = true
                         var sentPayload = event.payload
                         val createMeta = ResponseMeta()
                         val created = try {
@@ -1459,6 +1480,7 @@ internal object LedgerRepository {
                         }
                         if (serverId != null && serverId > 0) {
                             val req = json.decodeFromString<CreateTransactionRequest>(event.payload)
+                            if (req.isInstallment != null || req.clearInstallment) hasPushedInstallment = true
                             var sentPayload = event.payload
                             val updated = try {
                                 updateTransaction(serverId, req)
@@ -1510,9 +1532,13 @@ internal object LedgerRepository {
                         }
                     }
                     "DELETE" -> {
+                        val existingEntity = db.transactionDao().getTransactionByLocalId(event.localTargetId)
+                        if (existingEntity?.isInstallment == true || existingEntity?.source == "installment_repay") {
+                            hasPushedInstallment = true
+                        }
                         var serverId = event.serverTargetId
                         if (serverId == null || serverId <= 0) {
-                            serverId = db.transactionDao().getTransactionByLocalId(event.localTargetId)?.serverId
+                            serverId = existingEntity?.serverId
                         }
                         if (serverId != null && serverId > 0) {
                             try {
@@ -1552,10 +1578,11 @@ internal object LedgerRepository {
                 }
             }
         }
-        return FlushOutcome(
+        return@withLock FlushOutcome(
             hasPushed = hasPushed,
             hasTransientFailure = hasTransientFailure,
-            isUnauthorized = isUnauthorized
+            isUnauthorized = isUnauthorized,
+            hasPushedInstallment = hasPushedInstallment
         )
     }
 
@@ -1768,6 +1795,103 @@ internal object LedgerRepository {
                 )
             }
         }
+    }
+
+    suspend fun createCreditChannel(
+        name: String,
+        repaymentDay: Int,
+        code: String? = null,
+        apiClient: APIClient = getApiClient()
+    ): CreditChannel = withContext(Dispatchers.IO) {
+        val created = apiClient.createCreditChannel(
+            CreateCreditChannelRequest(
+                code = code?.trim()?.takeIf { it.isNotEmpty() },
+                name = name.trim(),
+                repaymentDay = repaymentDay
+            )
+        )
+        refreshInstallments(apiClient)
+        created
+    }
+
+    suspend fun updateCreditChannel(
+        id: Long,
+        name: String,
+        repaymentDay: Int,
+        code: String? = null,
+        apiClient: APIClient = getApiClient()
+    ): CreditChannel = withContext(Dispatchers.IO) {
+        val updated = apiClient.updateCreditChannel(
+            id,
+            UpdateCreditChannelRequest(
+                code = code?.trim()?.takeIf { it.isNotEmpty() },
+                name = name.trim(),
+                repaymentDay = repaymentDay
+            )
+        )
+        refreshInstallments(apiClient)
+        updated
+    }
+
+    suspend fun deleteCreditChannel(
+        id: Long,
+        apiClient: APIClient = getApiClient()
+    ) = withContext(Dispatchers.IO) {
+        apiClient.deleteCreditChannel(id)
+        refreshInstallments(apiClient)
+    }
+
+    suspend fun refreshCategoriesOnly(apiClient: APIClient = getApiClient()) = withContext(Dispatchers.IO) {
+        val allCats = apiClient.fetchCategories()
+        applyFetchedCategories(allCats)
+    }
+
+    suspend fun createCategory(
+        req: CreateCategoryRequest,
+        apiClient: APIClient = getApiClient()
+    ): CategoryOption = withContext(Dispatchers.IO) {
+        val created = apiClient.createCategory(req)
+        refreshCategoriesOnly(apiClient)
+        created
+    }
+
+    suspend fun updateCategory(
+        id: Long,
+        req: UpdateCategoryRequest,
+        apiClient: APIClient = getApiClient()
+    ): CategoryOption = withContext(Dispatchers.IO) {
+        val updated = apiClient.updateCategory(id, req)
+        refreshCategoriesOnly(apiClient)
+        updated
+    }
+
+    suspend fun deleteCategory(
+        id: Long,
+        migrateTo: String? = null,
+        apiClient: APIClient = getApiClient()
+    ) = withContext(Dispatchers.IO) {
+        apiClient.deleteCategory(id, migrateTo)
+        refreshCategoriesOnly(apiClient)
+    }
+
+    suspend fun upsertCategoryRule(
+        req: UpsertCategoryRuleRequest,
+        apiClient: APIClient = getApiClient()
+    ): CategoryRule = withContext(Dispatchers.IO) {
+        val saved = apiClient.upsertCategoryRule(req)
+        AutoLedgerCategoryMemory.mergeRemoteRules(appContext, listOf(saved))
+        saved
+    }
+
+    suspend fun deleteCategoryRule(
+        rule: com.looseleaf.feature.ledger.service.LearnedCategoryRule,
+        apiClient: APIClient = getApiClient()
+    ) = withContext(Dispatchers.IO) {
+        val sid = rule.serverId
+        if (sid != null && sid > 0L) {
+            apiClient.deleteCategoryRule(sid)
+        }
+        AutoLedgerCategoryMemory.removeRule(appContext, rule.txType, rule.matchKey)
     }
 
     fun clear() {

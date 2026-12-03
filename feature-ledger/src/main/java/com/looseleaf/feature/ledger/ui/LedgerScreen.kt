@@ -127,6 +127,8 @@ fun LedgerScreen(
     // 真实分期相关状态 (RC-140)
     var showInstallmentPlansSheet by remember { mutableStateOf(false) }
     var showNewInstallmentSheet by remember { mutableStateOf(false) }
+    var showCreditChannelsSheet by remember { mutableStateOf(false) }
+    var showCategoryManagerSheet by remember { mutableStateOf(false) }
     var viewingInstallmentPlanDetail by remember { mutableStateOf<InstallmentPlanDetailResponse?>(null) }
     var editingInstallmentPlanDetail by remember { mutableStateOf<InstallmentPlanDetailResponse?>(null) }
     var payingInstallmentItem by remember { mutableStateOf<Pair<InstallmentItem, String>?>(null) }
@@ -321,6 +323,32 @@ fun LedgerScreen(
                                     onClick = {
                                         showMoreMenu = false
                                         showInstallmentPlansSheet = true
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = "信贷渠道",
+                                            fontFamily = LedgerTheme.typography.serif,
+                                            color = colors.textPrimary
+                                        )
+                                    },
+                                    onClick = {
+                                        showMoreMenu = false
+                                        showCreditChannelsSheet = true
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = "分类管理",
+                                            fontFamily = LedgerTheme.typography.serif,
+                                            color = colors.textPrimary
+                                        )
+                                    },
+                                    onClick = {
+                                        showMoreMenu = false
+                                        showCategoryManagerSheet = true
                                     }
                                 )
                                 if (onOpenSettings != null) {
@@ -891,6 +919,43 @@ fun LedgerScreen(
                     }
                     showDeleteTxRepayConfirm = null
                 }
+            }
+        )
+    }
+
+    if (showCreditChannelsSheet) {
+        CreditChannelsSheet(
+            channels = creditChannels,
+            onDismissRequest = { showCreditChannelsSheet = false },
+            onCreateChannel = { name, day, code ->
+                LedgerRepository.createCreditChannel(name, day, code, apiClient)
+            },
+            onUpdateChannel = { id, name, day, code ->
+                LedgerRepository.updateCreditChannel(id, name, day, code, apiClient)
+            },
+            onDeleteChannel = { id ->
+                LedgerRepository.deleteCreditChannel(id, apiClient)
+            }
+        )
+    }
+
+    if (showCategoryManagerSheet) {
+        CategoryManagerSheet(
+            expenseOptions = ledgerSnapshot.expenseCategoryOptions,
+            incomeOptions = ledgerSnapshot.incomeCategoryOptions,
+            paymentOptions = ledgerSnapshot.paymentCategoryOptions,
+            onDismissRequest = { showCategoryManagerSheet = false },
+            onCreateCategory = { req ->
+                LedgerRepository.createCategory(req, apiClient)
+            },
+            onUpdateCategory = { id, req ->
+                LedgerRepository.updateCategory(id, req, apiClient)
+            },
+            onDeleteCategory = { id, migrateTo ->
+                LedgerRepository.deleteCategory(id, migrateTo, apiClient)
+            },
+            onDeleteRule = { rule ->
+                LedgerRepository.deleteCategoryRule(rule, apiClient)
             }
         )
     }

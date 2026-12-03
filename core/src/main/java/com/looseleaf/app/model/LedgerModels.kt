@@ -142,6 +142,32 @@ data class CreateCreditChannelRequest(
     val color: String? = null
 )
 
+@Serializable
+data class UpdateCreditChannelRequest(
+    val code: String? = null,
+    val name: String? = null,
+    @SerialName("repayment_day") val repaymentDay: Int? = null,
+    val color: String? = null
+)
+
+@Serializable
+data class CreateCategoryRequest(
+    val scope: String,
+    val name: String,
+    @SerialName("group_name") val groupName: String = "",
+    val keywords: String = "",
+    @SerialName("sort_order") val sortOrder: Int? = null
+)
+
+@Serializable
+data class UpdateCategoryRequest(
+    val name: String? = null,
+    @SerialName("group_name") val groupName: String? = null,
+    val keywords: String? = null,
+    @SerialName("sort_order") val sortOrder: Int? = null,
+    @SerialName("rename_records") val renameRecords: Boolean? = null
+)
+
 // 真实分期还款计划体系契约模型 (RC-140)
 
 @Serializable

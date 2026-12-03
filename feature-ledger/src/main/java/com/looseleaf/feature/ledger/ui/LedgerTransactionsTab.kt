@@ -188,6 +188,18 @@ internal fun TransactionsLedgerTab(
             }
         }
     }
+    val groupedTransactions = remember(visibleTransactions) {
+        visibleTransactions
+            .groupBy { tx ->
+                FormatUtils.parseOccurredInstantOrNull(tx.occurredAt)
+                    ?.atZone(FormatUtils.BeijingZone)
+                    ?.toLocalDate()
+                    ?.toString()
+                    ?: tx.occurredAt.take(10)
+            }
+            .toList()
+            .sortedByDescending { it.first }
+    }
 
     // 预留待确认条数计算
     val pendingCount = remember(transactions) {
@@ -540,17 +552,6 @@ internal fun TransactionsLedgerTab(
                     )
                 }
             } else {
-                val groupedTransactions = visibleTransactions
-                    .groupBy { tx ->
-                        FormatUtils.parseOccurredInstantOrNull(tx.occurredAt)
-                            ?.atZone(FormatUtils.BeijingZone)
-                            ?.toLocalDate()
-                            ?.toString()
-                            ?: tx.occurredAt.take(10)
-                    }
-                    .toList()
-                    .sortedByDescending { it.first }
-
                 groupedTransactions.forEach { (dateString, dayTxs) ->
                     item(key = "hdr_$dateString") {
                         val parsedDate = runCatching { LocalDate.parse(dateString) }.getOrNull()
@@ -638,7 +639,7 @@ internal fun TransactionsLedgerTab(
 
                     items(
                         items = dayTxs,
-                        key = { "tx_${it.id}_${it.syncStatus}" }
+                        key = { "tx_${it.id}" }
                     ) { tx ->
                         ArchiveSwipeRevealRow(
                             onDelete = { onDelete(tx) },

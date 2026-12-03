@@ -5,6 +5,7 @@ import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
+import com.looseleaf.app.darkroom.SignedMediaUrlKeyer
 import com.looseleaf.app.data.api.APIClient
 import com.looseleaf.app.data.security.CredentialStore
 import com.looseleaf.app.data.sync.SyncManager
@@ -43,6 +44,9 @@ class LooseLeafApp : Application(), ImageLoaderFactory {
         com.looseleaf.feature.ledger.LedgerModule.attachContext(this)
         com.looseleaf.feature.ledger.LedgerModule.setScheduleSyncListener {
             SyncManager.getInstance(this@LooseLeafApp).scheduleSync()
+        }
+        com.looseleaf.feature.ledger.LedgerModule.setScheduleDelayedSyncListener { delayMs ->
+            SyncManager.getInstance(this@LooseLeafApp).scheduleGraceSync(delayMs)
         }
 
         // 以下三件事都涉及磁盘 IO（SharedPreferences / KeyStore / WorkManager 入队），
@@ -103,6 +107,9 @@ class LooseLeafApp : Application(), ImageLoaderFactory {
                 APIClient.getInstance(this).okHttpClient.newBuilder()
                     .cache(null)
                     .build()
+            }
+            .components {
+                add(SignedMediaUrlKeyer())
             }
             .crossfade(true)
             .respectCacheHeaders(false)

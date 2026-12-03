@@ -134,6 +134,9 @@ internal interface LedgerOutboxDao {
         return getAllPendingEvents(now)
     }
 
+    @Query("SELECT MIN(next_retry_at) FROM ledger_outbox_events WHERE failed_at IS NULL AND next_retry_at > :now")
+    suspend fun getEarliestFuturePendingRetryAt(now: String): String?
+
     @Query("SELECT * FROM ledger_outbox_events WHERE event_id = :eventId LIMIT 1")
     suspend fun findEventById(eventId: String): LedgerOutboxEventEntity?
 

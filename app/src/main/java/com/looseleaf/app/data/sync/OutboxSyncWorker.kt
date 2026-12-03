@@ -12,6 +12,7 @@ import androidx.work.WorkerParameters
 import com.looseleaf.app.data.api.APIException
 import com.looseleaf.app.data.local.AppDatabase
 import com.looseleaf.app.utils.FormatUtils
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.withLock
 
 /**
@@ -94,15 +95,23 @@ class OutboxSyncWorker(
 
             // P0-3：旧版本事件目标模型迁移（-1 哨兵 + 负数 server_target_id）。
             // Application 启动时已经跑过一次；Worker 再兜底一次，幂等。
-            runCatching { syncManager.repairLegacySimpleEntityTargets() }
+            try {
+                syncManager.repairLegacySimpleEntityTargets()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+            }
 
             // MOB-P1-49：每轮排空前先清理 7 天前的死信，避免发件箱无限膨胀
-            runCatching {
+            try {
                 val cutoff = java.time.LocalDateTime.now(FormatUtils.BeijingZone)
                     .minusDays(DEAD_LETTER_RETENTION_DAYS)
                     .let { FormatUtils.toBeijingIsoString(it) }
                 val purged = outboxDao.purgeFailedEventsBefore(cutoff)
                 if (purged > 0) Log.i(TAG, "Purged $purged dead-letter outbox events older than $DEAD_LETTER_RETENTION_DAYS days")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
             }
 
             // MOB-P1-51 配套：排空循环。
@@ -178,6 +187,8 @@ class OutboxSyncWorker(
                         // 或进程重启才被投递，其它端一直看到旧内容。
                         attemptedEventIds.remove(event.eventId)
                     })
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     val code = (e as? APIException)?.code
                     Log.w(TAG, "Failed syncing event ${event.eventId} (${event.entityType}/${event.action}): ${e.message}")
@@ -225,11 +236,28 @@ class OutboxSyncWorker(
             }
 
             // MOB-P1-03: 同步排空独立账本数据库 (looseleaf_ledger.db) 发件箱
-            val ledgerOk = runCatching {
+            val ledgerOk = try {
                 com.looseleaf.feature.ledger.LedgerModule.syncTransactions(onlyIfPending = true)
-            }.getOrDefault(false)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                false
+            }
             if (!ledgerOk) {
                 anyFailed = true
+            }
+
+            if (!anyFailed && ledgerOk) {
+                val nextDelayMs = try {
+                    com.looseleaf.feature.ledger.LedgerModule.nextPendingDelayMs(applicationContext)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    null
+                }
+                if (nextDelayMs != null) {
+                    syncManager.scheduleGraceSync(nextDelayMs)
+                }
             }
 
             // 只要还有**可重试**的失败事件就整体退避重试（WorkManager 会按指数退避再跑一轮）。

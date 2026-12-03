@@ -27,10 +27,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -61,7 +62,95 @@ import com.looseleaf.app.ui.components.ArchiveTextField
 import com.looseleaf.app.ui.components.ArchiveToastManager
 import com.looseleaf.app.ui.components.FolioGlyphs
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * 进程级 OIDC 换取与重放防重协调器：屏幕旋转重建时不会取消在途换 token 请求，也不会丢弃已消费 code 集合。
+ */
+private object OidcSignInCoordinator {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    val isSigningIn = MutableStateFlow(false)
+    val redeemedCodes: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    fun exchangeCode(
+        appContext: Context,
+        apiClient: APIClient,
+        credentialStore: CredentialStore,
+        syncManager: SyncManager,
+        parsed: ParsedPairingPayload,
+        onSuccess: () -> Unit
+    ) {
+        val cleanCode = parsed.code.trim()
+        if (isSigningIn.value || cleanCode in redeemedCodes) return
+        isSigningIn.value = true
+
+        scope.launch {
+            val previousHub = apiClient.baseUrl
+            try {
+                apiClient.baseUrl = parsed.hubUrl
+
+                val defaultDeviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android"
+                val resp = apiClient.exchangeOidcCode(
+                    code = cleanCode,
+                    deviceName = defaultDeviceName,
+                    deviceModel = Build.MODEL ?: "Android"
+                )
+
+                val token = resp.resolvedToken
+                if (token.isBlank()) {
+                    throw IllegalStateException("服务器未返回有效的登录凭证")
+                }
+
+                redeemedCodes.add(cleanCode)
+
+                val finalHub = resp.hubUrl?.takeIf { it.isNotBlank() } ?: parsed.hubUrl
+                if (previousHub.isNotBlank() &&
+                    HubUrlPolicy.normalize(previousHub) != HubUrlPolicy.normalize(finalHub)
+                ) {
+                    LocalDataResetCoordinator.resetAll(
+                        context = appContext,
+                        syncManager = syncManager,
+                        reason = ResetReason.SWITCH_HUB
+                    )
+                }
+
+                apiClient.baseUrl = finalHub
+                credentialStore.deviceToken = token
+                credentialStore.deviceId = resp.resolvedSessionId
+                credentialStore.deviceName = resp.deviceName.ifBlank { defaultDeviceName }
+                credentialStore.accountSub = resp.account?.sub
+                credentialStore.accountName = resp.account?.name
+                credentialStore.accountEmail = resp.account?.email
+
+                SyncManager.resetSessionPulls()
+                val welcomeLabel = resp.account?.name?.takeIf { it.isNotBlank() }
+                    ?: resp.account?.email?.takeIf { it.isNotBlank() }
+                withContext(Dispatchers.Main.immediate) {
+                    ArchiveToastManager.show(
+                        if (welcomeLabel != null) "欢迎回来，$welcomeLabel" else "登录成功"
+                    )
+                    onSuccess()
+                }
+            } catch (e: CancellationException) {
+                if (previousHub.isNotBlank()) runCatching { apiClient.baseUrl = previousHub }
+                throw e
+            } catch (e: Exception) {
+                if (previousHub.isNotBlank()) runCatching { apiClient.baseUrl = previousHub }
+                withContext(Dispatchers.Main.immediate) {
+                    ArchiveToastManager.show("登录失败: ${e.message}", isError = true)
+                }
+            } finally {
+                isSigningIn.value = false
+            }
+        }
+    }
+}
 
 /**
  * 校验目标服务器地址并在系统默认浏览器拉起 Vesper Auth OAuth2/OIDC + PKCE 登录页。
@@ -117,7 +206,6 @@ fun PairingScreen(
     onSsoHubInitiated: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     val colors = LooseLeafTheme.colors
     val apiClient = remember { APIClient.getInstance(context) }
     val credentialStore = remember { CredentialStore.getInstance(context) }
@@ -136,8 +224,8 @@ fun PairingScreen(
         mutableStateOf(!initialSsoHubUrl.isNullOrBlank())
     }
     var isEditingServer by rememberSaveable { mutableStateOf(false) }
-    var isSigningIn by remember { mutableStateOf(false) }
-    val redeemedCodes = remember { mutableSetOf<String>() }
+    val isSigningIn by OidcSignInCoordinator.isSigningIn.collectAsState()
+    val latestOnPairingSuccess by rememberUpdatedState(onPairingSuccess)
 
     // 若收到指向非预期服务器的外部回调链接，需经用户二次确认防止钓鱼跳转
     var pendingExternalPayload by remember { mutableStateOf<String?>(null) }
@@ -160,11 +248,6 @@ fun PairingScreen(
             return
         }
 
-        val cleanCode = parsed.code.trim()
-        if (cleanCode in redeemedCodes) {
-            return
-        }
-
         when (val verdict = HubUrlPolicy.validate(parsed.hubUrl)) {
             is HubUrlPolicy.Verdict.Rejected -> {
                 ArchiveToastManager.show(verdict.reason, isError = true)
@@ -173,62 +256,14 @@ fun PairingScreen(
             is HubUrlPolicy.Verdict.Allowed -> Unit
         }
 
-        isSigningIn = true
-        scope.launch {
-            val previousHub = apiClient.baseUrl
-            try {
-                apiClient.baseUrl = parsed.hubUrl
-
-                val defaultDeviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android"
-                val resp = apiClient.exchangeOidcCode(
-                    code = cleanCode,
-                    deviceName = defaultDeviceName,
-                    deviceModel = Build.MODEL ?: "Android"
-                )
-
-                val token = resp.resolvedToken
-                if (token.isBlank()) {
-                    throw IllegalStateException("服务器未返回有效的登录凭证")
-                }
-
-                redeemedCodes.add(cleanCode)
-
-                val finalHub = resp.hubUrl?.takeIf { it.isNotBlank() } ?: parsed.hubUrl
-                if (previousHub.isNotBlank() &&
-                    HubUrlPolicy.normalize(previousHub) != HubUrlPolicy.normalize(finalHub)
-                ) {
-                    LocalDataResetCoordinator.resetAll(
-                        context = context,
-                        syncManager = syncManager,
-                        reason = ResetReason.SWITCH_HUB
-                    )
-                }
-
-                apiClient.baseUrl = finalHub
-                credentialStore.deviceToken = token
-                credentialStore.deviceId = resp.resolvedSessionId
-                credentialStore.deviceName = resp.deviceName.ifBlank { defaultDeviceName }
-                credentialStore.accountSub = resp.account?.sub
-                credentialStore.accountName = resp.account?.name
-                credentialStore.accountEmail = resp.account?.email
-
-                SyncManager.resetSessionPulls()
-                val welcomeLabel = resp.account?.name?.takeIf { it.isNotBlank() }
-                    ?: resp.account?.email?.takeIf { it.isNotBlank() }
-                ArchiveToastManager.show(
-                    if (welcomeLabel != null) "欢迎回来，$welcomeLabel" else "登录成功"
-                )
-                onPairingSuccess()
-            } catch (e: CancellationException) {
-                if (previousHub.isNotBlank()) runCatching { apiClient.baseUrl = previousHub }
-                throw e
-            } catch (e: Exception) {
-                if (previousHub.isNotBlank()) runCatching { apiClient.baseUrl = previousHub }
-                ArchiveToastManager.show("登录失败: ${e.message}", isError = true)
-            } finally {
-                isSigningIn = false
-            }
-        }
+        OidcSignInCoordinator.exchangeCode(
+            appContext = context.applicationContext,
+            apiClient = apiClient,
+            credentialStore = credentialStore,
+            syncManager = syncManager,
+            parsed = parsed,
+            onSuccess = { latestOnPairingSuccess() }
+        )
     }
 
     // 监听来自浏览器 OAuth2 认证完成后的回调深链

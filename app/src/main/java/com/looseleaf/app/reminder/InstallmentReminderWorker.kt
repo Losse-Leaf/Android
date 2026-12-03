@@ -23,6 +23,7 @@ import com.looseleaf.app.R
 import com.looseleaf.app.data.api.APIClient
 import com.looseleaf.app.data.security.CredentialStore
 import com.looseleaf.app.model.UpcomingInstallmentItem
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
@@ -48,6 +49,8 @@ class InstallmentReminderWorker(
             try {
                 checkAndNotify(applicationContext)
                 Result.success()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.w(TAG, "Installment reminder check failed", e)
                 Result.retry()

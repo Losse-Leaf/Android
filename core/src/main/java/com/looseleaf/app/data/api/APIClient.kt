@@ -408,6 +408,19 @@ class APIClient private constructor(private val context: Context) {
         return resp.items
     }
 
+    suspend fun createCategory(req: CreateCategoryRequest): CategoryOption {
+        return executeEnvelopeRequest("/api/v1/categories", "POST", body = req.toJsonBody())
+    }
+
+    suspend fun updateCategory(id: Long, req: UpdateCategoryRequest): CategoryOption {
+        return executeEnvelopeRequest("/api/v1/categories/$id", "PUT", body = req.toJsonBody())
+    }
+
+    suspend fun deleteCategory(id: Long, migrateTo: String? = null) {
+        val params = if (!migrateTo.isNullOrBlank()) mapOf("migrate_to" to migrateTo.trim()) else null
+        executeEnvelopeRequest<DeleteResponse>("/api/v1/categories/$id", "DELETE", queryParams = params)
+    }
+
     suspend fun fetchCategoryRules(): List<CategoryRule> {
         return executeEnvelopeRequest("/api/v1/category-rules", "GET")
     }
@@ -509,6 +522,14 @@ class APIClient private constructor(private val context: Context) {
 
     suspend fun createCreditChannel(req: CreateCreditChannelRequest): CreditChannel {
         return executeEnvelopeRequest("/api/v1/credit-channels", "POST", body = req.toJsonBody())
+    }
+
+    suspend fun updateCreditChannel(id: Long, req: UpdateCreditChannelRequest): CreditChannel {
+        return executeEnvelopeRequest("/api/v1/credit-channels/$id", "PUT", body = req.toJsonBody())
+    }
+
+    suspend fun deleteCreditChannel(id: Long) {
+        executeEnvelopeRequest<DeleteResponse>("/api/v1/credit-channels/$id", "DELETE")
     }
 
     // MARK: - 5.1 真实分期还款计划体系 (RC-140)
@@ -613,10 +634,26 @@ class APIClient private constructor(private val context: Context) {
         executeR2Put(putRequest)
     }
 
-    private suspend fun executeR2Put(putRequest: Request) = withContext(Dispatchers.IO) {
-        // 直传对象存储用于超大视频 / RAW 底片，不能用主客户端 90s 的 callTimeout
+    private suspend fun executeR2Put(putRequest: Request) {
+        // 直传对象存储用于超大视频 / RAW 底片，不能用主客户端 90s 的 callTimeout；使用 enqueue + invokeOnCancellation 支持协程取消
         val response = try {
-            uploadClient.newCall(putRequest).execute()
+            suspendCancellableCoroutine<Response> { cont ->
+                val call = uploadClient.newCall(putRequest)
+                cont.invokeOnCancellation { call.cancel() }
+                call.enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        if (cont.isActive) cont.resumeWithException(e)
+                    }
+
+                    override fun onResponse(call: Call, response: Response) {
+                        if (cont.isActive) {
+                            cont.resume(response)
+                        } else {
+                            response.close()
+                        }
+                    }
+                })
+            }
         } catch (e: IOException) {
             throw APIException(-1, humanizeNetworkError(e))
         }

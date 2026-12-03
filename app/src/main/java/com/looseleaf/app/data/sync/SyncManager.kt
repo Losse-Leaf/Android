@@ -171,8 +171,12 @@ class SyncManager private constructor(private val context: Context) {
                             if (item.filePath.isNotBlank()) orphanPaths += item.filePath
                         }
                     }
-                    if (evt.action == "CREATE" && (evt.entityType == "entry" || evt.entityType == "media_entry")) {
-                        database.entryDao().deleteByLocalId(evt.localTargetId)
+                    if (evt.action == "CREATE") {
+                        if (evt.entityType == "entry" || evt.entityType == "media_entry") {
+                            database.entryDao().deleteByLocalId(evt.localTargetId)
+                        } else if (evt.entityType == SimpleEntitySync.WISH && evt.localTargetId < 0) {
+                            database.wishDao().deleteById(evt.localTargetId)
+                        }
                     } else if (evt.action == "UPDATE" && evt.entityType == "entry") {
                         database.entryDao().updateSyncStatus(evt.localTargetId, STATUS_SYNCED)
                     }

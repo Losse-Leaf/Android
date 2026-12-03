@@ -126,4 +126,30 @@ class ModelSerializationTest {
         assertEquals(12, decoded.installmentMonths)
         assertEquals(10, decoded.repaymentDay)
     }
+
+    @Test
+    fun testCategoryAndChannelCrudPayloads() {
+        val createCat = com.looseleaf.app.model.CreateCategoryRequest(
+            scope = "expense",
+            name = "咖啡",
+            keywords = "星巴克,瑞幸"
+        )
+        val createCatJson = json.encodeToString(createCat)
+        assertTrue(createCatJson.contains("\"scope\":\"expense\""))
+        assertTrue(createCatJson.contains("\"name\":\"咖啡\""))
+
+        val updateCat = com.looseleaf.app.model.UpdateCategoryRequest(
+            name = "饮品",
+            renameRecords = true
+        )
+        val updateCatJson = json.encodeToString(updateCat)
+        assertTrue(updateCatJson.contains("\"rename_records\":true"))
+
+        val updateChannel = com.looseleaf.app.model.UpdateCreditChannelRequest(
+            name = "招行信用卡",
+            repaymentDay = 15
+        )
+        val updateChannelJson = json.encodeToString(updateChannel)
+        assertTrue(updateChannelJson.contains("\"repayment_day\":15"))
+    }
 }

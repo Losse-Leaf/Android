@@ -33,11 +33,15 @@ object LedgerModule {
         context: Context,
         credentialStore: CredentialStore? = null,
         apiClient: APIClient? = null,
-        onScheduleSync: (() -> Unit)? = null
+        onScheduleSync: (() -> Unit)? = null,
+        onScheduleDelayedSync: ((Long) -> Unit)? = null
     ) {
         LedgerRepository.init(context, credentialStore, apiClient)
         if (onScheduleSync != null) {
             LedgerRepository.onScheduleSyncListener = onScheduleSync
+        }
+        if (onScheduleDelayedSync != null) {
+            LedgerRepository.onScheduleDelayedSyncListener = onScheduleDelayedSync
         }
     }
 
@@ -51,6 +55,12 @@ object LedgerModule {
     fun setScheduleSyncListener(listener: () -> Unit) {
         LedgerRepository.onScheduleSyncListener = listener
     }
+
+    fun setScheduleDelayedSyncListener(listener: (Long) -> Unit) {
+        LedgerRepository.onScheduleDelayedSyncListener = listener
+    }
+
+    suspend fun nextPendingDelayMs(context: Context): Long? = LedgerRepository.nextPendingDelayMs(context)
 
     /** 检查应用是否覆盖更新并在授权已开时拉起保活与 NotificationListenerService 重绑 */
     fun ensureAutoLedgerAlive(

@@ -467,6 +467,8 @@ fun StreamScreen(
                 streamRowsVersion++
                 totalCount = refreshed.totalCount
                 hasMore = refreshed.entries.size < refreshed.totalCount
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Throwable) {
                 Log.e("LooseLeaf/Stream", "Error refreshing window in collect", e)
             } finally {

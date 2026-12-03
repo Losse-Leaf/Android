@@ -10,13 +10,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
@@ -29,9 +30,11 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.looseleaf.app.theme.ArchiveMotion
@@ -39,7 +42,6 @@ import com.looseleaf.app.theme.ArchiveShapes
 import com.looseleaf.app.theme.ArchiveTextStyles
 import com.looseleaf.app.theme.LooseLeafTheme
 import kotlinx.coroutines.launch
-import kotlin.math.roundToInt
 
 /**
  * 左滑露出操作行 (ArchiveSwipeRevealRow)
@@ -62,6 +64,7 @@ fun ArchiveSwipeRevealRow(
     val density = LocalDensity.current
     val actionWidthPx = with(density) { actionWidth.toPx() }
     val offsetX = remember { Animatable(0f) }
+    val isRevealed by remember { derivedStateOf { offsetX.value < -10f } }
     val coroutineScope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
 
@@ -69,23 +72,29 @@ fun ArchiveSwipeRevealRow(
         modifier = modifier
             .fillMaxWidth()
             .clip(ArchiveShapes.md)
+            .semantics {
+                customActions = listOf(
+                    CustomAccessibilityAction(deleteLabel) {
+                        onDelete()
+                        true
+                    }
+                )
+            }
     ) {
-        // 背景层：右侧删除操作
+        // 背景层：右侧删除操作（视觉参数全部在 graphicsLayer / draw 阶段读取，避免滑动每帧重组）
         Box(
             modifier = Modifier
                 .matchParentSize()
                 .background(backgroundColor),
             contentAlignment = Alignment.CenterEnd
         ) {
-            val revealFraction = (-offsetX.value / actionWidthPx).coerceIn(0f, 1f)
-            // 橡皮筋区里按钮跟着变宽，填满露出的空隙
-            val revealedWidth = with(density) { (-offsetX.value).coerceAtLeast(actionWidthPx).toDp() }
             Box(
                 modifier = Modifier
-                    .width(revealedWidth)
+                    .width(actionWidth)
                     .fillMaxHeight()
                     .padding(vertical = 6.dp, horizontal = 6.dp)
                     .graphicsLayer {
+                        val revealFraction = (-offsetX.value / actionWidthPx).coerceIn(0f, 1f)
                         alpha = revealFraction
                         val s = 0.85f + 0.15f * revealFraction
                         scaleX = s
@@ -122,11 +131,11 @@ fun ArchiveSwipeRevealRow(
             }
         }
 
-        // 前景层：主内容，水平拖拽 + 阻尼停靠
+        // 前景层：主内容，使用 graphicsLayer 平移避免布局测绘重跑
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .offset { IntOffset(offsetX.value.roundToInt(), 0) }
+                .graphicsLayer { translationX = offsetX.value }
                 .background(backgroundColor)
                 .pointerInput(actionWidthPx) {
                     val velocityTracker = VelocityTracker()
@@ -175,7 +184,7 @@ fun ArchiveSwipeRevealRow(
             content()
 
             // 露出状态时拦截前景点击：点任意处只收起
-            if (offsetX.value < -10f) {
+            if (isRevealed) {
                 Box(
                     modifier = Modifier
                         .matchParentSize()
