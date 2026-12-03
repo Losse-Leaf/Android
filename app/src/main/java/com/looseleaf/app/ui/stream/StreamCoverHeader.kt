@@ -56,7 +56,7 @@ import kotlin.math.roundToInt
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun StreamCoverHeader(
-    collapseFraction: Float,
+    collapseFractionProvider: () -> Float,
     activeFilterCount: Int,
     onFilterClick: () -> Unit,
     onSearchClick: () -> Unit,
@@ -71,9 +71,6 @@ internal fun StreamCoverHeader(
     modifier: Modifier = Modifier
 ) {
     val colors = LooseLeafTheme.colors
-    val fraction = collapseFraction.coerceIn(0f, 1f)
-    val expandedAlpha = (1f - fraction * 1.6f).coerceIn(0f, 1f)
-    val compactAlpha = ((fraction - 0.55f) / 0.45f).coerceIn(0f, 1f)
 
     val dateLine = remember {
         val now = LocalDate.now(com.looseleaf.app.utils.FormatUtils.BeijingZone)
@@ -99,6 +96,19 @@ internal fun StreamCoverHeader(
         )
     } else Modifier
 
+    val compactTitleClickModifier = if (onTitleLongClick != null) {
+        Modifier.combinedClickable(
+            interactionSource = remember { MutableInteractionSource() },
+            indication = null,
+            onClick = {},
+            onLongClick = {
+                if (collapseFractionProvider() > 0.45f) {
+                    onTitleLongClick()
+                }
+            }
+        )
+    } else Modifier
+
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -116,8 +126,11 @@ internal fun StreamCoverHeader(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .weight(1f)
-                    .graphicsLayer { alpha = compactAlpha }
-                    .then(if (compactAlpha > 0f) titleClickModifier else Modifier)
+                    .graphicsLayer {
+                        val f = collapseFractionProvider().coerceIn(0f, 1f)
+                        alpha = ((f - 0.55f) / 0.45f).coerceIn(0f, 1f)
+                    }
+                    .then(compactTitleClickModifier)
             ) {
                 MastheadSeal(size = 16.dp)
                 Spacer(modifier = Modifier.width(9.dp))
@@ -183,14 +196,18 @@ internal fun StreamCoverHeader(
                 .clipToBounds()
                 .layout { measurable, constraints ->
                     // 按收起比例等比收缩高度（内容自身按完整尺寸测量，不会被压扁或截断）
+                    val f = collapseFractionProvider().coerceIn(0f, 1f)
                     val placeable = measurable.measure(constraints.copy(minHeight = 0))
-                    val visibleHeight = (placeable.height * (1f - fraction)).roundToInt()
+                    val visibleHeight = (placeable.height * (1f - f)).roundToInt()
                     layout(placeable.width, visibleHeight) {
                         placeable.placeRelative(0, 0)
                     }
                 }
                 .onSizeChanged { onCollapsibleHeightChanged(it.height) }
-                .graphicsLayer { alpha = expandedAlpha }
+                .graphicsLayer {
+                    val f = collapseFractionProvider().coerceIn(0f, 1f)
+                    alpha = (1f - f * 1.6f).coerceIn(0f, 1f)
+                }
                 .padding(bottom = 14.dp)
         ) {
             Text(

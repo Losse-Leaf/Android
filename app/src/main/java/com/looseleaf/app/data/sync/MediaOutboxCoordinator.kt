@@ -12,6 +12,7 @@ import com.looseleaf.app.model.Attachment
 import com.looseleaf.app.model.CreateEntryRequest
 import com.looseleaf.app.utils.FormatUtils
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -288,8 +289,10 @@ internal class MediaOutboxCoordinator(
                 }.awaitAll()
             }
         } finally {
-            // 哪怕同批第 N 张失败，也立即把前 N-1 张已传成功的 Attachment 写回 Outbox 载荷，下轮重试直接复用不重传
-            runCatching { persistUploadedAttachments() }
+            // 哪怕同批第 N 张失败或工作器被取消，也立即把前 N-1 张已传成功的 Attachment 写回 Outbox 载荷，下轮重试直接复用不重传
+            withContext(NonCancellable) {
+                runCatching { persistUploadedAttachments() }
+            }
         }
 
         val latestMediaEvent = database.outboxDao().findEventById(event.eventId)
@@ -382,8 +385,15 @@ internal class MediaOutboxCoordinator(
                         (updateReq.attachmentIds ?: emptyList()) +
                             selectedAttachments.map { it.id }
                         ).distinct()
+                    val reboundUpdate = database.outboxDao().findEventById(pendingUpdate.eventId)
+                        ?: pendingUpdate.copy(
+                            serverTargetId = serverEntry.id,
+                            failedAt = null,
+                            lastError = null,
+                            retryCount = 0
+                        )
                     database.outboxDao().insert(
-                        pendingUpdate.copy(
+                        reboundUpdate.copy(
                             payload = json.encodeToString(
                                 updateReq.copy(
                                     attachmentIds = finalIds.takeIf { it.isNotEmpty() },

@@ -2,6 +2,10 @@
     <string name="app_name">散页</string>
     <string name="shortcut_ledger_short">记一笔</string>
     <string name="shortcut_ledger_long">口袋极速触觉记账</string>
+    <string name="shortcut_note_short">写散页</string>
+    <string name="shortcut_note_long">随手记录一篇新散页</string>
+    <string name="shortcut_camera_short">拍一张</string>
+    <string name="shortcut_camera_long">现场拍照并记录散页</string>
 
     <!-- main_activity -->
     <string name="main_activity_title_01">散页身份验证</string>

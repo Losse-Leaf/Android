@@ -70,21 +70,29 @@ class CredentialStore private constructor(context: Context) {
         appContext.getSharedPreferences(SETTINGS_PREFS_FILE, Context.MODE_PRIVATE)
     }
 
-    private val securePrefs: SharedPreferences? by lazy { createSecurePrefs() }
+    @Volatile
+    private var cachedSecurePrefs: SharedPreferences? = null
+
+    private fun getOrCreateSecurePrefs(): SharedPreferences? {
+        cachedSecurePrefs?.let { return it }
+        return synchronized(this) {
+            cachedSecurePrefs ?: createSecurePrefs()?.also { cachedSecurePrefs = it }
+        }
+    }
 
     /** KeyStore 不可用时为 false，此时不允许配对（宁可不入网，也不明文存 token）。 */
     val isSecureStorageAvailable: Boolean
-        get() = securePrefs != null
+        get() = getOrCreateSecurePrefs() != null
 
     /**
-     * 在后台线程预热 [securePrefs]。
+     * 在后台线程预热 [getOrCreateSecurePrefs]。
      *
      * `EncryptedSharedPreferences.create` 会走 KeyStore + 读文件，属于 IO。
      * MainActivity 组合期要读 `isPaired()`，若此时还没初始化，这笔 IO 就落到了主线程，
      * 因此 Application.onCreate 里先在 IO 上把它建好。
      */
     fun warmUp() {
-        securePrefs
+        getOrCreateSecurePrefs()
     }
 
     private fun createSecurePrefs(): SharedPreferences? {
@@ -140,7 +148,8 @@ class CredentialStore private constructor(context: Context) {
             if (tokenLoaded) return cachedDeviceToken
             synchronized(this) {
                 if (!tokenLoaded) {
-                    cachedDeviceToken = securePrefs?.getString(KEY_DEVICE_TOKEN, null)
+                    val prefs = getOrCreateSecurePrefs() ?: return null
+                    cachedDeviceToken = prefs.getString(KEY_DEVICE_TOKEN, null)
                         ?.takeIf { it.isNotBlank() }
                     tokenLoaded = true
                 }
@@ -148,9 +157,16 @@ class CredentialStore private constructor(context: Context) {
             return cachedDeviceToken
         }
         set(value) {
+            val prefs = getOrCreateSecurePrefs()
+            if (prefs == null) {
+                cachedDeviceToken = null
+                tokenLoaded = false
+                settings.edit().putBoolean(KEY_PAIRED_FLAG, false).apply()
+                return
+            }
             cachedDeviceToken = value?.takeIf { it.isNotBlank() }
             tokenLoaded = true
-            securePrefs?.edit()?.putString(KEY_DEVICE_TOKEN, value)?.apply()
+            prefs.edit().putString(KEY_DEVICE_TOKEN, value).apply()
             // 同步配对态镜像：让主线程可以零 KeyStore 成本判断「是否已入网」
             settings.edit()
                 .putBoolean(KEY_PAIRED_FLAG, !value.isNullOrBlank())
@@ -158,9 +174,9 @@ class CredentialStore private constructor(context: Context) {
         }
 
     var deviceId: String?
-        get() = securePrefs?.getString(KEY_DEVICE_ID, null)
+        get() = getOrCreateSecurePrefs()?.getString(KEY_DEVICE_ID, null)
         set(value) {
-            securePrefs?.edit()?.putString(KEY_DEVICE_ID, value)?.apply()
+            getOrCreateSecurePrefs()?.edit()?.putString(KEY_DEVICE_ID, value)?.apply()
         }
 
     var deviceName: String
@@ -269,7 +285,7 @@ class CredentialStore private constructor(context: Context) {
     fun clearCredentials() {
         cachedDeviceToken = null
         tokenLoaded = true
-        securePrefs?.edit()
+        getOrCreateSecurePrefs()?.edit()
             ?.remove(KEY_DEVICE_TOKEN)
             ?.remove(KEY_DEVICE_ID)
             ?.remove(KEY_DEVICE_NAME)

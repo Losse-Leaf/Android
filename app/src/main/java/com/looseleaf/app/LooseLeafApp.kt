@@ -100,7 +100,9 @@ class LooseLeafApp : Application(), ImageLoaderFactory {
                     .build()
             }
             .okHttpClient {
-                APIClient.getInstance(this).okHttpClient
+                APIClient.getInstance(this).okHttpClient.newBuilder()
+                    .cache(null)
+                    .build()
             }
             .crossfade(true)
             .respectCacheHeaders(false)

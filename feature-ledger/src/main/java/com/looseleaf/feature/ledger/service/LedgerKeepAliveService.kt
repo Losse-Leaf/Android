@@ -172,6 +172,9 @@ class LedgerKeepAliveService : Service() {
         internal var isServiceRunning = false
             private set
 
+        @Volatile
+        private var lastNotifiedStatusText: String? = null
+
         fun start(context: Context) {
             val appCtx = context.applicationContext
             if (!AutoLedgerListenerStatus.isAutoRecordEnabled(appCtx) ||
@@ -196,6 +199,7 @@ class LedgerKeepAliveService : Service() {
         fun stop(context: Context) {
             val appCtx = context.applicationContext
             isServiceRunning = false
+            lastNotifiedStatusText = null
             runCatching {
                 appCtx.stopService(Intent(appCtx, LedgerKeepAliveService::class.java))
             }
@@ -204,10 +208,13 @@ class LedgerKeepAliveService : Service() {
         fun refreshNotification(context: Context) {
             if (!isServiceRunning) return
             val appCtx = context.applicationContext
+            val statusText = resolveStatusText(appCtx)
+            if (statusText == lastNotifiedStatusText) return
             runCatching {
                 ensureChannel(appCtx)
                 val nm = appCtx.getSystemService(NotificationManager::class.java) ?: return
-                nm.notify(NOTIFICATION_ID, buildNotification(appCtx))
+                nm.notify(NOTIFICATION_ID, buildNotification(appCtx, statusText))
+                lastNotifiedStatusText = statusText
             }
         }
 
@@ -230,14 +237,20 @@ class LedgerKeepAliveService : Service() {
             nm.createNotificationChannel(channel)
         }
 
-        private fun buildNotification(context: Context): Notification {
+        private fun resolveStatusText(context: Context): String {
             val enabled = AutoLedgerListenerStatus.isNotificationAccessEnabledInSettings(context)
             val connected = AutoLedgerListenerStatus.isListenerBinderConnected.value
-            val statusText = when {
+            return when {
                 !enabled -> "通知读取权未开启 · 点击去设置"
                 connected -> "正在后台监听微信、支付宝与银行动账"
                 else -> "正在尝试重新连接系统通知监听..."
             }
+        }
+
+        private fun buildNotification(
+            context: Context,
+            statusText: String = resolveStatusText(context)
+        ): Notification {
             val launchIntent = context.packageManager
                 .getLaunchIntentForPackage(context.packageName)
                 ?.apply {

@@ -90,7 +90,7 @@ fun EntryDetailSheetDialog(
     onDismiss: () -> Unit,
     onSaveEdit: (CreateEntryRequest, List<Attachment>) -> Unit,
     onDelete: () -> Unit,
-    onPhotoClick: (String, String?) -> Unit
+    onPhotoClick: (LightboxPayload) -> Unit
 ) {
     val colors = LooseLeafTheme.colors
     val context = LocalContext.current
@@ -195,7 +195,7 @@ fun EntryDetailSheetDialog(
             if (isEditing) isEditing = false else onDismiss()
         },
         actionText = if (isEditing) stringResource(R.string.stream_dialogs_text_03) else "修订",
-        isActionEnabled = !isEditing || editTitle.isNotBlank() || editContent.isNotBlank() || editAttachments.isNotEmpty(),
+        isActionEnabled = !isEditing || (!isUploadingPhoto && (editTitle.isNotBlank() || editContent.isNotBlank() || editAttachments.isNotEmpty())),
         onAction = {
             if (isEditing) saveAction() else isEditing = true
         }
@@ -586,8 +586,13 @@ internal fun GlobalSearchDialog(
     onOpenWish: ((Long) -> Unit)? = null
 ) {
     val colors = LooseLeafTheme.colors
+    val context = LocalContext.current
+    val syncManager = remember { com.looseleaf.app.data.sync.SyncManager.getInstance(context) }
     var searchQuery by remember { mutableStateOf("") }
     var searchResult by remember { mutableStateOf<com.looseleaf.app.model.GlobalSearchResponse?>(null) }
+    var localTransactions by remember { mutableStateOf<List<com.looseleaf.app.model.Transaction>>(emptyList()) }
+    var isOfflineFallback by remember { mutableStateOf(false) }
+    var fallbackNotice by remember { mutableStateOf<String?>(null) }
     var isSearching by remember { mutableStateOf(false) }
     var viewingDetail by remember { mutableStateOf<Pair<String, String>?>(null) }
     var searchJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
@@ -640,13 +645,26 @@ internal fun GlobalSearchDialog(
                             searchJob = scope.launch {
                                 kotlinx.coroutines.delay(280)
                                 isSearching = true
-                                runCatching {
+                                try {
                                     searchResult = apiClient.searchGlobalArchive(q)
+                                    localTransactions = emptyList()
+                                    isOfflineFallback = false
+                                    fallbackNotice = null
+                                } catch (e: kotlinx.coroutines.CancellationException) {
+                                    throw e
+                                } catch (_: Exception) {
+                                    isOfflineFallback = true
+                                    fallbackNotice = "离线本地结果（未连中枢）"
+                                    searchResult = syncManager.searchLocalEntriesAndWishes(q)
+                                    localTransactions = com.looseleaf.feature.ledger.LedgerModule.searchLocalTransactions(context, q)
                                 }
                                 isSearching = false
                             }
                         } else {
                             searchResult = null
+                            localTransactions = emptyList()
+                            isOfflineFallback = false
+                            fallbackNotice = null
                             isSearching = false
                         }
                     },
@@ -693,6 +711,9 @@ internal fun GlobalSearchDialog(
                                 .clickable(role = Role.Button) {
                                     searchQuery = ""
                                     searchResult = null
+                                    localTransactions = emptyList()
+                                    isOfflineFallback = false
+                                    fallbackNotice = null
                                 },
                             contentAlignment = Alignment.Center
                         ) {
@@ -707,10 +728,29 @@ internal fun GlobalSearchDialog(
                 }
             }
 
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(10.dp))
+
+            if (isOfflineFallback && !fallbackNotice.isNullOrBlank()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp)
+                        .clip(ArchiveShapes.sm)
+                        .background(colors.archiveSubtle)
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = fallbackNotice!!,
+                        style = ArchiveTextStyles.meta,
+                        color = colors.inkSecondary
+                    )
+                }
+            }
 
             val res = searchResult
-            if (res == null || (res.entries.isEmpty() && res.wishes.isEmpty())) {
+            val hasResults = res != null && (res.entries.isNotEmpty() || res.wishes.isNotEmpty() || localTransactions.isNotEmpty())
+            if (!hasResults) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
@@ -752,7 +792,7 @@ internal fun GlobalSearchDialog(
                         .heightIn(min = 260.dp, max = 480.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    if (res.entries.isNotEmpty()) {
+                    if (res!!.entries.isNotEmpty()) {
                         item {
                             SearchGroupLabel(stringResource(R.string.stream_dialogs_entries_count, res.entries.size))
                         }
@@ -821,6 +861,50 @@ internal fun GlobalSearchDialog(
                                     color = colors.inkPrimary,
                                     maxLines = 1
                                 )
+                            }
+                        }
+                    }
+
+                    if (localTransactions.isNotEmpty()) {
+                        item {
+                            SearchGroupLabel("本地账目（${localTransactions.size}）")
+                        }
+                        items(localTransactions, key = { "tx_${it.id}" }) { tx ->
+                            val sign = if (tx.type == "income") "+" else "-"
+                            val amountLabel = "$sign${FormatUtils.centsToYuanString(tx.amount)}"
+                            SearchResultRow(
+                                badge = "账",
+                                badgeTint = colors.accentWarm,
+                                onClick = {
+                                    viewingDetail = "账目 · ${tx.title.ifBlank { tx.category }}" to listOfNotNull(
+                                        "分类：${tx.category}",
+                                        "金额：$amountLabel",
+                                        "方式：${tx.paymentMethod?.takeIf { it.isNotBlank() } ?: "默认"}",
+                                        "时间：${FormatUtils.formatDisplayDateTime(tx.occurredAt)}",
+                                        tx.note?.takeIf { it.isNotBlank() }?.let { "备注：$it" }
+                                    ).joinToString("\n\n")
+                                },
+                                trailing = amountLabel,
+                                trailingTint = if (tx.type == "income") colors.inkSecondary else colors.accentWarm
+                            ) {
+                                SearchHighlightText(
+                                    text = tx.title.ifBlank { tx.category },
+                                    query = searchQuery,
+                                    fontSize = 15.sp,
+                                    fontFamily = ArchiveFontFamilies.Reading,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.inkPrimary,
+                                    maxLines = 1
+                                )
+                                if (!tx.note.isNullOrBlank()) {
+                                    SearchHighlightText(
+                                        text = tx.note!!,
+                                        query = searchQuery,
+                                        fontSize = 12.sp,
+                                        color = colors.inkSecondary,
+                                        maxLines = 1
+                                    )
+                                }
                             }
                         }
                     }

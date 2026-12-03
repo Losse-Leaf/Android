@@ -148,6 +148,13 @@ internal object AutoLedgerCategoryMemory {
         }
     }
 
+    fun isWarmupDone(context: Context?): Boolean {
+        synchronized(lock) {
+            ensureLoadedLocked(context)
+            return warmupDone || expenseRules.isNotEmpty() || incomeRules.isNotEmpty()
+        }
+    }
+
     /**
      * 冷启动历史预热：仅在尚未预热且本地规则为空时执行一次。
      * 只吸收「非自动记账来源」的手动/已校验账目，彻底隔离旧版自动记账的误判脏数据。

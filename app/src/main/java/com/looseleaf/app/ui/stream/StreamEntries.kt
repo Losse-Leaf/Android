@@ -197,15 +197,23 @@ internal fun OnThisDayCard(
  * - 1 张：4:3 横幅；2 / 4 张：方形双列；其余：方形三列
  * - 12dp 圆角、4dp 间隙，加载前以相纸衬底色占位
  */
+data class LightboxPayload(
+    val urls: List<String>,
+    val initialIndex: Int = 0,
+    val metas: List<String?> = emptyList()
+)
+
 @Composable
 internal fun StreamImageAttachments(
     attachments: List<Attachment>,
     apiClient: APIClient,
-    onPhotoClick: (String, String?) -> Unit,
+    onPhotoClick: (LightboxPayload) -> Unit,
     modifier: Modifier = Modifier
 ) {
     if (attachments.isEmpty()) return
     val gap = 4.dp
+    val resolvedUrls = remember(attachments) { attachments.map { apiClient.resolveMediaUrl(it.url) } }
+    val resolvedMetas = remember(attachments) { attachments.map { it.originalFilename } }
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -215,24 +223,25 @@ internal fun StreamImageAttachments(
             1 -> {
                 AttachmentTile(
                     attachment = attachments.first(),
-                    apiClient = apiClient,
-                    onPhotoClick = onPhotoClick,
+                    fullUrl = resolvedUrls.first(),
+                    onClick = { onPhotoClick(LightboxPayload(resolvedUrls, 0, resolvedMetas)) },
                     modifier = Modifier
                         .fillMaxWidth()
                         .aspectRatio(4f / 3f)
                 )
             }
             2, 4 -> {
-                attachments.chunked(2).forEach { row ->
+                attachments.chunked(2).forEachIndexed { rowIdx, row ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(gap)
                     ) {
-                        row.forEach { att ->
+                        row.forEachIndexed { colIdx, att ->
+                            val flatIndex = rowIdx * 2 + colIdx
                             AttachmentTile(
                                 attachment = att,
-                                apiClient = apiClient,
-                                onPhotoClick = onPhotoClick,
+                                fullUrl = resolvedUrls[flatIndex],
+                                onClick = { onPhotoClick(LightboxPayload(resolvedUrls, flatIndex, resolvedMetas)) },
                                 modifier = Modifier
                                     .weight(1f)
                                     .aspectRatio(1f)
@@ -242,16 +251,17 @@ internal fun StreamImageAttachments(
                 }
             }
             else -> {
-                attachments.chunked(3).forEach { row ->
+                attachments.chunked(3).forEachIndexed { rowIdx, row ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(gap)
                     ) {
-                        row.forEach { att ->
+                        row.forEachIndexed { colIdx, att ->
+                            val flatIndex = rowIdx * 3 + colIdx
                             AttachmentTile(
                                 attachment = att,
-                                apiClient = apiClient,
-                                onPhotoClick = onPhotoClick,
+                                fullUrl = resolvedUrls[flatIndex],
+                                onClick = { onPhotoClick(LightboxPayload(resolvedUrls, flatIndex, resolvedMetas)) },
                                 modifier = Modifier
                                     .weight(1f)
                                     .aspectRatio(1f)
@@ -272,26 +282,28 @@ internal fun StreamImageAttachments(
 @Composable
 private fun AttachmentTile(
     attachment: Attachment,
-    apiClient: APIClient,
-    onPhotoClick: (String, String?) -> Unit,
+    fullUrl: String,
+    onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val colors = LooseLeafTheme.colors
-    val fullUrl = remember(attachment.url) { apiClient.resolveMediaUrl(attachment.url) }
     val meta = attachment.originalFilename
+    val imageRequest = remember(context, fullUrl) {
+        ImageRequest.Builder(context)
+            .data(fullUrl)
+            .crossfade(true)
+            .diskCacheKey(fullUrl)
+            .build()
+    }
     Box(
         modifier = modifier
             .clip(ArchiveShapes.sm)
             .background(colors.filmMatteBg)
-            .clickable(role = Role.Image) { onPhotoClick(fullUrl, meta) }
+            .clickable(role = Role.Image) { onClick() }
     ) {
         AsyncImage(
-            model = ImageRequest.Builder(context)
-                .data(fullUrl)
-                .crossfade(true)
-                .diskCacheKey(fullUrl)
-                .build(),
+            model = imageRequest,
             contentDescription = meta ?: "记录照片",
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize()
@@ -304,7 +316,7 @@ private fun AttachmentTile(
 internal fun EntryAttachmentsGrid(
     attachments: List<Attachment>,
     apiClient: APIClient,
-    onPhotoClick: (String, String?) -> Unit,
+    onPhotoClick: (LightboxPayload) -> Unit,
     modifier: Modifier = Modifier
 ) {
     StreamImageAttachments(
@@ -416,7 +428,7 @@ internal fun StreamEntryCard(
     apiClient: APIClient,
     onClick: (LifeEntry) -> Unit,
     onDelete: (LifeEntry) -> Unit,
-    onPhotoClick: (String, String?) -> Unit,
+    onPhotoClick: (LightboxPayload) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val entry = row.entry

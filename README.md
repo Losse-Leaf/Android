@@ -1,7 +1,7 @@
 # 《散页》（Loose Leaf）· Android 随行端
 
 > Kotlin + Jetpack Compose 原生 Android 应用：第一现场速记、口袋触觉账本、随行影像装裱。
-> 工程规范：[`docs/mobile.md`](../docs/mobile.md) ｜ 后端契约：[`docs/backend.md`](../docs/backend.md) ｜ 跨端约定：[`docs/README.md`](../docs/README.md) §四
+> 工程规范：[`docs/mobile.md`](https://github.com/Losse-Leaf/docs/blob/main/mobile.md) ｜ 后端契约：[`docs/backend.md`](https://github.com/Losse-Leaf/docs/blob/main/backend.md) ｜ 跨端约定：[`docs/README.md`](https://github.com/Losse-Leaf/docs/blob/main/README.md) §四
 
 ---
 

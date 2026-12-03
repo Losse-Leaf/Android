@@ -83,6 +83,8 @@ internal fun SettingsScreen(
     serverHost: String,
     appearanceMode: AppearanceMode,
     onAppearanceModeChanged: (AppearanceMode) -> Unit,
+    highContrast: Boolean = false,
+    onHighContrastChanged: ((Boolean) -> Unit)? = null,
     isBiometricsEnabled: Boolean,
     onBiometricsChanged: (Boolean) -> Unit,
     isInstallmentReminderEnabled: Boolean = true,
@@ -204,6 +206,15 @@ internal fun SettingsScreen(
 
             // 二、偏好与安全
             SettingsGroup(title = "偏好与安全") {
+                if (onHighContrastChanged != null) {
+                    SettingsSwitchRow(
+                        title = "高对比度模式",
+                        subtitle = "加深次级文字与纸页分割线，强光阅读更清晰",
+                        checked = highContrast,
+                        onCheckedChange = onHighContrastChanged
+                    )
+                    SettingsRowDivider()
+                }
                 SettingsSwitchRow(
                     title = "生物识别门禁",
                     subtitle = "应用切入后台或冷启动时需验证面容 / 指纹",

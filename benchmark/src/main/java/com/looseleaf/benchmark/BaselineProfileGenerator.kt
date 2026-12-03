@@ -48,14 +48,14 @@ class BaselineProfileGenerator {
             startActivityAndWait()
             device.waitForIdle()
 
-            // 等首屏出现：已配对时是时间流，未配对时是入网页
+            // 等首屏出现：已配对时是散页/记账，未配对时是配对中枢
             val streamVisible = device.wait(
-                Until.hasObject(By.textContains("时光生活刻度")),
+                Until.hasObject(By.text("散页")),
                 15_000
             )
             if (!streamVisible) {
-                device.wait(Until.hasObject(By.textContains("随行入网")), 5_000)
-                // 未配对：只采集启动 + 入网页即可，后续交互没有意义
+                device.wait(Until.hasObject(By.textContains("Vesper Auth")), 5_000)
+                // 未配对：只采集启动 + 配对页即可
                 return@collect
             }
 
@@ -73,16 +73,16 @@ class BaselineProfileGenerator {
             device.pressBack()
             device.waitForIdle()
 
-            // 切换账本：触发账本首屏（分类 / 信贷 / 资产并行拉取）与月度列表
-            device.findObject(By.text("账本"))?.click()
+            // 切换记账：触发账本首屏（分类 / 信贷 / 资产并行拉取）与月度列表
+            device.findObject(By.text("记账"))?.click()
             device.waitForIdle()
             repeat(2) {
                 device.findObject(By.scrollable(true))?.fling(Direction.DOWN)
                 device.waitForIdle()
             }
 
-            // 回到时间流，让滚动位置与首屏路径也进入 profile
-            device.findObject(By.text("时间流"))?.click()
+            // 回到散页，让滚动位置与首屏路径也进入 profile
+            device.findObject(By.text("散页"))?.click()
             device.waitForIdle()
         }
     }

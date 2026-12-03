@@ -4,8 +4,8 @@ import android.content.Context
 import android.os.Build
 import android.util.Log
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 /**
@@ -26,7 +26,8 @@ object CrashReporter {
     private const val CRASH_DIR = "crash"
     private const val CRASH_FILE = "last_crash.txt"
 
-    private val timeFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+    private val timeFormatter: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.US)
 
     /** 安装全局异常处理器（必须在 Application.onCreate 的最早期调用） */
     fun install(context: Context) {
@@ -62,7 +63,7 @@ object CrashReporter {
         val dir = File(context.filesDir, CRASH_DIR).apply { mkdirs() }
         val file = File(dir, CRASH_FILE)
         val sb = StringBuilder()
-        sb.append("time=").append(timeFormat.format(Date())).append('\n')
+        sb.append("time=").append(timeFormatter.format(ZonedDateTime.now(FormatUtils.BeijingZone))).append('\n')
         val packageInfo = runCatching {
             context.packageManager.getPackageInfo(context.packageName, 0)
         }.getOrNull()

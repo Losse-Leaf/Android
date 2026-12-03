@@ -4,6 +4,7 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.looseleaf.app.data.local.AppDatabase
 import com.looseleaf.app.data.local.CachedEntryEntity
+import com.looseleaf.app.data.local.EntryDateRange
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -78,7 +79,7 @@ class StreamQueryTest {
     @Test
     fun `all 口径返回全部并按发生时间倒序`() {
         seed()
-        val rows = runBlocking { db.entryDao().getEntriesPage("all", null, 100, 0) }
+        val rows = runBlocking { db.entryDao().getEntriesPage("all", null, null, 100, 0) }
         assertEquals(5, rows.size)
         // 2026 的条目应当排在 2025 之前
         assertTrue(rows.first().occurredAt > rows.last().occurredAt)
@@ -87,7 +88,7 @@ class StreamQueryTest {
     @Test
     fun `wish 口径包含心愿与挂着心愿的日常`() {
         seed()
-        val rows = runBlocking { db.entryDao().getEntriesPage("wish", null, 100, 0) }
+        val rows = runBlocking { db.entryDao().getEntriesPage("wish", null, null, 100, 0) }
         val titles = rows.map { it.title }.toSet()
         assertTrue("心愿条目" in titles)
         assertTrue("日常但挂着心愿" in titles)
@@ -97,7 +98,7 @@ class StreamQueryTest {
     @Test
     fun `daily 口径只收没有任何归属的日常`() {
         seed()
-        val rows = runBlocking { db.entryDao().getEntriesPage("daily", null, 100, 0) }
+        val rows = runBlocking { db.entryDao().getEntriesPage("daily", null, null, 100, 0) }
         val titles = rows.map { it.title }.toSet()
         // 注意：daily 口径**不区分年份**（年份是另一个独立筛选维度），
         // 因此「旧年份」这条纯日常同样命中。
@@ -107,9 +108,11 @@ class StreamQueryTest {
     @Test
     fun `年份筛选只返回该年`() {
         seed()
-        val rows = runBlocking { db.entryDao().getEntriesPage("all", "2026", 100, 0) }
+        val (s26, e26) = EntryDateRange.yearBounds(2026)
+        val rows = runBlocking { db.entryDao().getEntriesPage("all", s26, e26, 100, 0) }
         assertEquals(4, rows.size)
-        val old = runBlocking { db.entryDao().getEntriesPage("all", "2025", 100, 0) }
+        val (s25, e25) = EntryDateRange.yearBounds(2025)
+        val old = runBlocking { db.entryDao().getEntriesPage("all", s25, e25, 100, 0) }
         assertEquals(1, old.size)
         assertEquals("旧年份", old.first().title)
     }
@@ -117,13 +120,13 @@ class StreamQueryTest {
     @Test
     fun `分页 offset 与 limit 正确切分`() {
         seed()
-        val first = runBlocking { db.entryDao().getEntriesPage("all", null, 2, 0) }
-        val second = runBlocking { db.entryDao().getEntriesPage("all", null, 2, 2) }
+        val first = runBlocking { db.entryDao().getEntriesPage("all", null, null, 2, 0) }
+        val second = runBlocking { db.entryDao().getEntriesPage("all", null, null, 2, 2) }
         assertEquals(2, first.size)
         assertEquals(2, second.size)
         // 两页之间不应有重叠
         assertTrue(first.map { it.localId }.toSet().intersect(second.map { it.localId }.toSet()).isEmpty())
-        val count = runBlocking { db.entryDao().countEntries("all", null) }
+        val count = runBlocking { db.entryDao().countEntries("all", null, null) }
         assertEquals(5, count)
     }
 
@@ -147,7 +150,7 @@ class StreamQueryTest {
                 )
             )
         }
-        val rows = runBlocking { db.entryDao().getEntriesPage("all", null, 100, 0) }
+        val rows = runBlocking { db.entryDao().getEntriesPage("all", null, null, 100, 0) }
         assertTrue("已标记删除" !in rows.map { it.title })
     }
 
@@ -155,10 +158,12 @@ class StreamQueryTest {
     fun `组合筛选：仅日常且指定2026年`() {
         seed()
         val dao = db.entryDao()
+        val (s26, e26, mNull) = EntryDateRange.bounds(2026, null)
         val rows = runBlocking {
             dao.getEntriesPageFiltered(
-                year = "2026",
-                month = null,
+                startIso = s26,
+                endIso = e26,
+                monthOnly = mNull,
                 hasCategories = true,
                 includeDaily = true,
                 includeWish = false,
@@ -173,8 +178,9 @@ class StreamQueryTest {
         }
         val count = runBlocking {
             dao.countEntriesFiltered(
-                year = "2026",
-                month = null,
+                startIso = s26,
+                endIso = e26,
+                monthOnly = mNull,
                 hasCategories = true,
                 includeDaily = true,
                 includeWish = false,
@@ -194,9 +200,11 @@ class StreamQueryTest {
     fun `月份查询：返回某年份下实际有记录的月份`() {
         seed()
         val dao = db.entryDao()
-        val months = runBlocking { dao.getAvailableMonthsForYear("2026") }
+        val (s26, e26) = EntryDateRange.yearBounds(2026)
+        val months = runBlocking { dao.getAvailableMonthsForYear(s26, e26) }
         assertEquals(listOf(3), months) // seed 中的 2026 条目发生在 03 月
-        val months2025 = runBlocking { dao.getAvailableMonthsForYear("2025") }
+        val (s25, e25) = EntryDateRange.yearBounds(2025)
+        val months2025 = runBlocking { dao.getAvailableMonthsForYear(s25, e25) }
         assertEquals(listOf(5), months2025) // seed 中的 2025 条目发生在 05 月
     }
 
@@ -232,8 +240,9 @@ class StreamQueryTest {
         }
         val imageRows = runBlocking {
             dao.getEntriesPageFiltered(
-                year = null,
-                month = null,
+                startIso = null,
+                endIso = null,
+                monthOnly = null,
                 hasCategories = false,
                 includeDaily = false,
                 includeWish = false,
@@ -251,8 +260,9 @@ class StreamQueryTest {
 
         val pendingRows = runBlocking {
             dao.getEntriesPageFiltered(
-                year = null,
-                month = null,
+                startIso = null,
+                endIso = null,
+                monthOnly = null,
                 hasCategories = false,
                 includeDaily = false,
                 includeWish = false,
@@ -284,8 +294,9 @@ class StreamQueryTest {
         }
         fun query(daily: Boolean, wish: Boolean, gallery: List<String>): Set<String> = runBlocking {
             dao.getEntriesPageFiltered(
-                year = null,
-                month = null,
+                startIso = null,
+                endIso = null,
+                monthOnly = null,
                 hasCategories = true,
                 includeDaily = daily,
                 includeWish = wish,
@@ -310,8 +321,9 @@ class StreamQueryTest {
         )
         val count = runBlocking {
             dao.countEntriesFiltered(
-                year = null,
-                month = null,
+                startIso = null,
+                endIso = null,
+                monthOnly = null,
                 hasCategories = true,
                 includeDaily = false,
                 includeWish = false,

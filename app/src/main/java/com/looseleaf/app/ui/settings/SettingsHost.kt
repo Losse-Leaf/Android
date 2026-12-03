@@ -35,6 +35,8 @@ import kotlinx.coroutines.launch
 internal fun SettingsHost(
     appearanceMode: AppearanceMode,
     onAppearanceModeChanged: (AppearanceMode) -> Unit,
+    highContrast: Boolean,
+    onHighContrastChanged: (Boolean) -> Unit,
     onUnpair: () -> Unit,
     onBack: () -> Unit
 ) {
@@ -131,6 +133,8 @@ internal fun SettingsHost(
             credentialStore.appearanceMode = mode
             onAppearanceModeChanged(mode)
         },
+        highContrast = highContrast,
+        onHighContrastChanged = onHighContrastChanged,
         isBiometricsEnabled = isBiometricsEnabled,
         onBiometricsChanged = { enabled ->
             isBiometricsEnabled = enabled

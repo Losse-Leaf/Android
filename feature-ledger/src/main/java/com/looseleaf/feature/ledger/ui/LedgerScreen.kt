@@ -65,6 +65,11 @@ import java.time.format.DateTimeFormatter
  * - 赤陶色作为主要交互强调色
  * - 顶部排布：顶栏 -> 纯文字视图切换（流水 | 心愿单） -> 错误条 -> 列表内容
  */
+private val YearMonthSaver = androidx.compose.runtime.saveable.Saver<YearMonth, String>(
+    save = { it.toString() },
+    restore = { runCatching { YearMonth.parse(it) }.getOrNull() ?: YearMonth.now(FormatUtils.BeijingZone) }
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LedgerScreen(
@@ -73,6 +78,9 @@ fun LedgerScreen(
     modifier: Modifier = Modifier,
     requestedTab: Int? = null,
     onRequestedTabConsumed: (() -> Unit)? = null,
+    openUpcomingInstallmentsToken: Int = 0,
+    onUpcomingInstallmentsConsumed: (() -> Unit)? = null,
+    scrollToTopTrigger: Int = 0,
     wishlistTabContent: (@Composable (Modifier) -> Unit)? = null,
     wishlistCount: Int? = null,
     onRefreshWishlist: (suspend () -> Unit)? = null,
@@ -109,7 +117,7 @@ fun LedgerScreen(
     }
 
     var showQuickRecordSheet by rememberSaveable { mutableStateOf(false) }
-    var isPrivacyMasked by remember { mutableStateOf(credentialStore.isBiometricsEnabled) }
+    var isPrivacyMasked by rememberSaveable { mutableStateOf(credentialStore.isBiometricsEnabled) }
     var showMoreMenu by remember { mutableStateOf(false) }
     var showMonthPickerSheet by remember { mutableStateOf(false) }
     var showPendingConfirmSheet by remember { mutableStateOf(false) }
@@ -128,6 +136,20 @@ fun LedgerScreen(
     var showUnpayInstallmentConfirm by remember { mutableStateOf<InstallmentItem?>(null) }
     var showDeleteTxRepayConfirm by remember { mutableStateOf<Transaction?>(null) }
 
+    androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_STOP) {
+        if (credentialStore.isBiometricsEnabled) {
+            isPrivacyMasked = true
+        }
+    }
+
+    LaunchedEffect(openUpcomingInstallmentsToken) {
+        if (openUpcomingInstallmentsToken > 0) {
+            selectedTab = 0
+            showUpcomingInstallmentsSheet = true
+            onUpcomingInstallmentsConsumed?.invoke()
+        }
+    }
+
     var snackbarData by remember { mutableStateOf<ArchiveSnackbarData?>(null) }
 
     LaunchedEffect(snackbarData) {
@@ -137,7 +159,7 @@ fun LedgerScreen(
         }
     }
 
-    var selectedYearMonth by remember {
+    var selectedYearMonth by rememberSaveable(stateSaver = YearMonthSaver) {
         mutableStateOf(YearMonth.now(FormatUtils.BeijingZone))
     }
 
@@ -153,11 +175,17 @@ fun LedgerScreen(
 
     val transactionsListState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
 
+    LaunchedEffect(scrollToTopTrigger) {
+        if (scrollToTopTrigger > 0 && selectedTab == 0) {
+            transactionsListState.animateScrollToItem(0)
+        }
+    }
+
     var isScrollingUp by remember { mutableStateOf(true) }
-    var prevScrollIndex by remember { mutableIntStateOf(0) }
-    var prevScrollOffset by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(transactionsListState) {
+        var prevScrollIndex = 0
+        var prevScrollOffset = 0
         snapshotFlow { transactionsListState.firstVisibleItemIndex to transactionsListState.firstVisibleItemScrollOffset }
             .collect { (idx, off) ->
                 if (idx > prevScrollIndex || (idx == prevScrollIndex && off > prevScrollOffset + 12)) {
@@ -329,7 +357,7 @@ fun LedgerScreen(
                             onAddWishClick?.invoke()
                         }
                     },
-                    modifier = Modifier.offset(y = fabOffset),
+                    modifier = Modifier.offset { androidx.compose.ui.unit.IntOffset(0, fabOffset.roundToPx()) },
                     icon = {
                         Icon(
                             imageVector = FolioGlyphs.Plus,
@@ -570,7 +598,6 @@ fun LedgerScreen(
             exchangeRates = ledgerSnapshot.exchangeRates,
             onTransactionCreated = {
                 showQuickRecordSheet = false
-                refreshAllData()
             }
         )
     }
@@ -587,7 +614,7 @@ fun LedgerScreen(
             incomeCategoryOptions = ledgerSnapshot.incomeCategoryOptions,
             exchangeRates = ledgerSnapshot.exchangeRates,
             onDismiss = { editingTransaction = null },
-            onSaved = { refreshAllData() },
+            onSaved = { editingTransaction = null },
             onRequestDeleteRepayConfirm = { showDeleteTxRepayConfirm = it },
             onTransactionDeletedWithUndo = { snackbarData = it },
             onOpenInstallmentPlanDetail = { viewingInstallmentPlanDetail = it }

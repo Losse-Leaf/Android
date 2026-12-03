@@ -12,6 +12,8 @@ import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -153,5 +155,65 @@ class LedgerCurrencyRepositoryTest {
         assertTrue(LedgerRepository.transactionsHaveSameContent(baseTx, baseTx.copy()))
         assertFalse(LedgerRepository.transactionsHaveSameContent(baseTx, baseTx.copy(currency = "EUR")))
         assertFalse(LedgerRepository.transactionsHaveSameContent(baseTx, baseTx.copy(originalAmount = 2100L)))
+    }
+
+    @Test
+    fun `delete and undo preserves foreign currency fields and delete grace period blocks pull resurrection`() = runBlocking {
+        val localId = db.transactionDao().insert(
+            com.looseleaf.feature.ledger.data.CachedTransactionEntity(
+                serverId = 205L,
+                amount = 14500L,
+                currency = "USD",
+                originalAmount = 2000L,
+                exchangeRate = 7.25,
+                type = "expense",
+                category = "订阅",
+                title = "OpenAI API",
+                occurredAt = "2026-12-01T15:00:00+08:00",
+                syncStatus = "SYNCED"
+            )
+        )
+
+        val ticket = LedgerRepository.deleteTransaction(205L, db = db)
+        assertNotNull(ticket)
+
+        val pendingAfterDelete = db.transactionDao().getTransactionByLocalId(localId)!!
+        assertEquals("PENDING_DELETE", pendingAfterDelete.syncStatus)
+
+        // 删除宽限期内的 DELETE 事件不得被 getAllPendingEvents 立即取出，但已在发件箱中待撤销
+        assertTrue(db.outboxDao().getAllPendingEvents().isEmpty())
+        val storedDelete = db.outboxDao().findEventByTarget(localId, "DELETE")
+        assertNotNull(storedDelete)
+        assertFalse(storedDelete?.nextRetryAt.isNullOrBlank())
+
+        // 宽限期内拉取到远端旧数据时，不得把 PENDING_DELETE 行复活为 SYNCED
+        LedgerRepository.mergeTransactions(
+            db,
+            listOf(
+                Transaction(
+                    id = 205L,
+                    amount = 14500L,
+                    currency = "USD",
+                    originalAmount = 2000L,
+                    exchangeRate = 7.25,
+                    type = "expense",
+                    category = "订阅",
+                    title = "OpenAI API",
+                    occurredAt = "2026-12-01T15:00:00+08:00"
+                )
+            )
+        )
+        assertEquals("PENDING_DELETE", db.transactionDao().getTransactionByLocalId(localId)?.syncStatus)
+
+        val restored = LedgerRepository.undoDeleteTransaction(ticket!!, db = db)
+        assertTrue(restored)
+        assertNull(db.outboxDao().findEventByTarget(localId, "DELETE"))
+
+        val afterUndo = db.transactionDao().getTransactionByLocalId(localId)!!
+        assertEquals("SYNCED", afterUndo.syncStatus)
+        assertEquals("USD", afterUndo.currency)
+        assertEquals(2000L, afterUndo.originalAmount)
+        assertEquals(7.25, afterUndo.exchangeRate, 1e-6)
+        assertEquals(14500L, afterUndo.amount)
     }
 }

@@ -6,7 +6,10 @@ import android.util.Log
 import com.looseleaf.core.BuildConfig
 import com.looseleaf.app.model.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -209,6 +212,10 @@ class APIClient private constructor(private val context: Context) {
                 .apply()
         }
 
+    fun clearHttpCache() {
+        runCatching { okHttpClient.cache?.evictAll() }
+    }
+
     // 回调获取当前持久化的 Token
     var tokenProvider: (() -> String?)? = null
 
@@ -274,7 +281,23 @@ class APIClient private constructor(private val context: Context) {
     ): T = withContext(Dispatchers.IO) {
         val request = buildRequest(path, method, queryParams, body)
         val response = try {
-            client.newCall(request).execute()
+            suspendCancellableCoroutine<Response> { cont ->
+                val call = client.newCall(request)
+                cont.invokeOnCancellation { call.cancel() }
+                call.enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        if (cont.isActive) cont.resumeWithException(e)
+                    }
+
+                    override fun onResponse(call: Call, response: Response) {
+                        if (cont.isActive) {
+                            cont.resume(response)
+                        } else {
+                            response.close()
+                        }
+                    }
+                })
+            }
         } catch (e: IOException) {
             throw APIException(-1, humanizeNetworkError(e))
         }

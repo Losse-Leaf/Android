@@ -52,6 +52,8 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.LocalDateTime
@@ -124,9 +126,20 @@ internal fun QuickNoteSheet(
     onDismiss: () -> Unit,
     syncManager: SyncManager,
     apiClient: APIClient,
-    onSuccess: () -> Unit
+    onSuccess: () -> Unit,
+    autoLaunchCamera: Boolean = false,
+    initialSharedText: String? = null,
+    initialSharedImageUris: List<Uri> = emptyList()
 ) {
-    QuickNoteSheetBody(onDismiss, syncManager, apiClient, onSuccess)
+    QuickNoteSheetBody(
+        onDismiss = onDismiss,
+        syncManager = syncManager,
+        apiClient = apiClient,
+        onSuccess = onSuccess,
+        autoLaunchCamera = autoLaunchCamera,
+        initialSharedText = initialSharedText,
+        initialSharedImageUris = initialSharedImageUris
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -135,7 +148,10 @@ private fun QuickNoteSheetBody(
     onDismiss: () -> Unit,
     syncManager: SyncManager,
     @Suppress("UNUSED_PARAMETER") apiClient: APIClient,
-    onSuccess: () -> Unit
+    onSuccess: () -> Unit,
+    autoLaunchCamera: Boolean = false,
+    initialSharedText: String? = null,
+    initialSharedImageUris: List<Uri> = emptyList()
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -147,7 +163,7 @@ private fun QuickNoteSheetBody(
     var noteTitle by remember { mutableStateOf(draftStore.getString("${draftPrefix}title").orEmpty()) }
     var noteContent by remember { mutableStateOf(draftStore.getString("${draftPrefix}content").orEmpty()) }
     var noteLocation by remember { mutableStateOf(draftStore.getString("${draftPrefix}location").orEmpty()) }
-    var isPrivate by remember { mutableStateOf(false) }
+    var isPrivate by remember { mutableStateOf(draftStore.getString("${draftPrefix}is_private") == "1") }
     // 方式 A 原生分类：空串 = 日常；草稿里保留上次选择
     var noteCategory by remember {
         mutableStateOf(
@@ -170,32 +186,35 @@ private fun QuickNoteSheetBody(
     }
     var isSubmitting by remember { mutableStateOf(false) }
 
-    LaunchedEffect(noteTitle, noteContent, noteLocation, noteOccurredAt, noteCategory) {
+    var attachedPhotos by rememberSaveable(saver = attachedPhotosSaver) {
+        val rawJson = draftStore.getString("${draftPrefix}photos")
+        val savedModels = rawJson?.let {
+            runCatching { Json.decodeFromString<List<AttachedPhotoSaveModel>>(it) }.getOrNull()
+        }.orEmpty()
+        mutableStateOf(savedModels.filter { File(it.filePath).exists() }.map { it.toItem() })
+    }
+    var isProcessingPhoto by remember { mutableStateOf(false) }
+    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingCameraFile by remember { mutableStateOf<File?>(null) }
+
+    LaunchedEffect(noteTitle, noteContent, noteLocation, noteOccurredAt, noteCategory, isPrivate, attachedPhotos) {
         delay(300)
         draftStore.putString("${draftPrefix}category", noteCategory)
         draftStore.putString("${draftPrefix}title", noteTitle)
         draftStore.putString("${draftPrefix}content", noteContent)
         draftStore.putString("${draftPrefix}location", noteLocation)
+        draftStore.putString("${draftPrefix}is_private", if (isPrivate) "1" else "0")
+        draftStore.putString(
+            "${draftPrefix}photos",
+            Json.encodeToString(attachedPhotos.map { it.toSaveModel() })
+        )
         draftStore.putString(
             "${draftPrefix}occurred_at_millis",
             noteOccurredAt.atZone(FormatUtils.BeijingZone).toInstant().toEpochMilli().toString()
         )
     }
 
-    var attachedPhotos by rememberSaveable(saver = attachedPhotosSaver) { mutableStateOf<List<AttachedPhotoItem>>(emptyList()) }
-    var isProcessingPhoto by remember { mutableStateOf(false) }
-
     var noteSubmitted by remember { mutableStateOf(false) }
-    DisposableEffect(Unit) {
-        onDispose {
-            val isChangingConfig = (context as? android.app.Activity)?.isChangingConfigurations == true
-            if (!noteSubmitted && !isChangingConfig) {
-                attachedPhotos.forEach { photo ->
-                    runCatching { photo.savedFile.delete() }
-                }
-            }
-        }
-    }
 
     val fetchCurrentLocation: () -> Unit = {
         scope.launch {
@@ -234,116 +253,169 @@ private fun QuickNoteSheetBody(
         }
     }
 
-    // 使用 OpenMultipleDocuments 替代系统 Photo Picker：Android 13-15 Photo Picker 会剥离 EXIF GPS 坐标，
-    // 而文档选择器无需额外存储权限即可读取原图完整拍摄时间与 GPS 元信息。
-    val galleryLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenMultipleDocuments()
-    ) { uris: List<Uri> ->
+    val decodeSemaphore = remember { Semaphore(2) }
+
+    val processSelectedUris: (List<Uri>) -> Unit = { uris ->
         if (uris.isNotEmpty()) {
             if (attachedPhotos.size >= 9) {
                 ArchiveToastManager.show("相纸已满 9 张，请先移除后再装入", isError = true)
-                return@rememberLauncherForActivityResult
-            }
-            scope.launch {
-                isProcessingPhoto = true
-                try {
-                    val remainingSlots = 9 - attachedPhotos.size
-                    val targetUris = uris.take(remainingSlots)
-                    val rawItems = withContext(Dispatchers.IO) {
-                        targetUris.map { uri ->
-                            async {
-                                val res = ImagePipeline.processImage(context, uri)
-                                val saved = syncManager.saveCompressedImageToOutboxDir(res.compressedBytes)
-                                AttachedPhotoItem(
-                                    previewUri = "file://${saved.absolutePath}",
-                                    processed = AttachedPhotoMeta(
-                                        mimeType = res.mimeType,
-                                        width = res.width,
-                                        height = res.height,
-                                        exif = res.exif,
-                                        contentHash = res.contentHash
-                                    ),
-                                    savedFile = saved
-                                )
-                            }
-                        }.awaitAll()
-                    }
-                    val seenHashes = attachedPhotos.mapNotNull {
-                        it.processed.contentHash.takeIf { h -> h.isNotBlank() }
-                    }.toMutableSet()
-                    val newItems = mutableListOf<AttachedPhotoItem>()
-                    var skippedDuplicates = 0
-                    for (item in rawItems) {
-                        val hash = item.processed.contentHash
-                        if (hash.isNotBlank() && !seenHashes.add(hash)) {
-                            skippedDuplicates++
-                            runCatching { item.savedFile.delete() }
-                        } else {
-                            newItems.add(item)
-                        }
-                    }
-                    if (newItems.isNotEmpty()) {
-                        attachedPhotos = (attachedPhotos + newItems).take(9)
-                        // 发照片优先读取元信息（EXIF）中的拍摄时间与 GPS 地点
-                        var appliedExifTime = false
-                        var appliedExifLocation = false
-
-                        val exifDateTime = newItems.firstNotNullOfOrNull { item ->
-                            FormatUtils.parseExifDateTimeOrNull(
-                                item.processed.exif.dateTimeOriginal,
-                                item.processed.exif.offsetTimeOriginal
-                            )
-                        }
-                        if (exifDateTime != null && !userEditedTime) {
-                            noteOccurredAt = exifDateTime
-                            appliedExifTime = true
-                        }
-
-                        val exifCoords = newItems.firstNotNullOfOrNull { item ->
-                            val lat = item.processed.exif.latitude
-                            val lng = item.processed.exif.longitude
-                            if (lat != null && lng != null) lat to lng else null
-                        }
-                        if (exifCoords != null && (!userEditedLocation || noteLocation.isBlank())) {
-                            isLocating = true
-                            try {
-                                val resolved = LocationHelper.resolveCoordinates(
-                                    context = context,
-                                    latitude = exifCoords.first,
-                                    longitude = exifCoords.second
-                                )
-                                if (resolved != null && resolved.locationName.isNotBlank() && (!userEditedLocation || noteLocation.isBlank())) {
-                                    noteLocation = resolved.locationName
-                                    appliedExifLocation = true
+            } else {
+                scope.launch {
+                    isProcessingPhoto = true
+                    try {
+                        val remainingSlots = 9 - attachedPhotos.size
+                        val targetUris = uris.take(remainingSlots)
+                        val rawItems = withContext(Dispatchers.IO) {
+                            targetUris.map { uri ->
+                                async {
+                                    decodeSemaphore.withPermit {
+                                        val res = ImagePipeline.processImage(context, uri)
+                                        val saved = syncManager.saveCompressedImageToOutboxDir(res.compressedBytes)
+                                        AttachedPhotoItem(
+                                            previewUri = "file://${saved.absolutePath}",
+                                            processed = AttachedPhotoMeta(
+                                                mimeType = res.mimeType,
+                                                width = res.width,
+                                                height = res.height,
+                                                exif = res.exif,
+                                                contentHash = res.contentHash
+                                            ),
+                                            savedFile = saved
+                                        )
+                                    }
                                 }
-                            } finally {
-                                isLocating = false
+                            }.awaitAll()
+                        }
+                        val seenHashes = attachedPhotos.mapNotNull {
+                            it.processed.contentHash.takeIf { h -> h.isNotBlank() }
+                        }.toMutableSet()
+                        val newItems = mutableListOf<AttachedPhotoItem>()
+                        var skippedDuplicates = 0
+                        for (item in rawItems) {
+                            val hash = item.processed.contentHash
+                            if (hash.isNotBlank() && !seenHashes.add(hash)) {
+                                skippedDuplicates++
+                                runCatching { item.savedFile.delete() }
+                            } else {
+                                newItems.add(item)
                             }
                         }
+                        if (newItems.isNotEmpty()) {
+                            attachedPhotos = (attachedPhotos + newItems).take(9)
+                            var appliedExifTime = false
+                            var appliedExifLocation = false
 
-                        val dupSuffix = if (skippedDuplicates > 0) "（已跳过 $skippedDuplicates 张重复相纸）" else ""
-                        val toastMsg = when {
-                            appliedExifTime && appliedExifLocation ->
-                                "已装裱 ${newItems.size} 张相纸，已读取拍摄时间与地点$dupSuffix"
-                            appliedExifTime ->
-                                "已装裱 ${newItems.size} 张相纸，已读取拍摄时间$dupSuffix"
-                            appliedExifLocation ->
-                                "已装裱 ${newItems.size} 张相纸，已读取拍摄地点$dupSuffix"
-                            else ->
-                                "已装裱 ${newItems.size} 张相纸$dupSuffix"
+                            val exifDateTime = newItems.firstNotNullOfOrNull { item ->
+                                FormatUtils.parseExifDateTimeOrNull(
+                                    item.processed.exif.dateTimeOriginal,
+                                    item.processed.exif.offsetTimeOriginal
+                                )
+                            }
+                            if (exifDateTime != null && !userEditedTime) {
+                                noteOccurredAt = exifDateTime
+                                appliedExifTime = true
+                            }
+
+                            val exifCoords = newItems.firstNotNullOfOrNull { item ->
+                                val lat = item.processed.exif.latitude
+                                val lng = item.processed.exif.longitude
+                                if (lat != null && lng != null) lat to lng else null
+                            }
+                            if (exifCoords != null && (!userEditedLocation || noteLocation.isBlank())) {
+                                isLocating = true
+                                try {
+                                    val resolved = LocationHelper.resolveCoordinates(
+                                        context = context,
+                                        latitude = exifCoords.first,
+                                        longitude = exifCoords.second
+                                    )
+                                    if (resolved != null && resolved.locationName.isNotBlank() && (!userEditedLocation || noteLocation.isBlank())) {
+                                        noteLocation = resolved.locationName
+                                        appliedExifLocation = true
+                                    }
+                                } finally {
+                                    isLocating = false
+                                }
+                            }
+
+                            val dupSuffix = if (skippedDuplicates > 0) "（已跳过 $skippedDuplicates 张重复相纸）" else ""
+                            val toastMsg = when {
+                                appliedExifTime && appliedExifLocation ->
+                                    "已装裱 ${newItems.size} 张相纸，已读取拍摄时间与地点$dupSuffix"
+                                appliedExifTime ->
+                                    "已装裱 ${newItems.size} 张相纸，已读取拍摄时间$dupSuffix"
+                                appliedExifLocation ->
+                                    "已装裱 ${newItems.size} 张相纸，已读取拍摄地点$dupSuffix"
+                                else ->
+                                    "已装裱 ${newItems.size} 张相纸$dupSuffix"
+                            }
+                            ArchiveToastManager.show(toastMsg)
+                        } else if (skippedDuplicates > 0) {
+                            ArchiveToastManager.show("所选相纸已在列表中，已跳过重复装裱")
                         }
-                        ArchiveToastManager.show(toastMsg)
-                    } else if (skippedDuplicates > 0) {
-                        ArchiveToastManager.show("所选相纸已在列表中，已跳过重复装裱")
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        ArchiveToastManager.show("相纸装裱失败: ${e.message}", isError = true)
+                    } finally {
+                        isProcessingPhoto = false
                     }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    ArchiveToastManager.show("相纸装裱失败: ${e.message}", isError = true)
-                } finally {
-                    isProcessingPhoto = false
                 }
             }
+        }
+    }
+
+    // 使用 OpenMultipleDocuments 替代系统 Photo Picker：保留完整 EXIF GPS 与拍摄时间
+    val galleryLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris: List<Uri> ->
+        processSelectedUris(uris)
+    }
+
+    val cameraLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success: Boolean ->
+        val capturedUri = pendingCameraUri
+        val capturedFile = pendingCameraFile
+        pendingCameraUri = null
+        pendingCameraFile = null
+        if (success && capturedUri != null) {
+            processSelectedUris(listOf(capturedUri))
+        } else {
+            runCatching { capturedFile?.delete() }
+        }
+    }
+
+    val launchCameraCapture: () -> Unit = {
+        if (attachedPhotos.size >= 9) {
+            ArchiveToastManager.show("相纸已满 9 张，请先移除后再拍摄", isError = true)
+        } else if (!isProcessingPhoto) {
+            runCatching {
+                val cameraDir = File(context.cacheDir, "camera").apply { mkdirs() }
+                val photoFile = File(cameraDir, "capture_${System.currentTimeMillis()}.jpg")
+                val uri = androidx.core.content.FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    photoFile
+                )
+                pendingCameraFile = photoFile
+                pendingCameraUri = uri
+                cameraLauncher.launch(uri)
+            }.onFailure {
+                ArchiveToastManager.show("无法唤起系统相机：${it.message}", isError = true)
+            }
+        }
+    }
+
+    LaunchedEffect(initialSharedText, initialSharedImageUris, autoLaunchCamera) {
+        if (!initialSharedText.isNullOrBlank()) {
+            noteContent = if (noteContent.isBlank()) initialSharedText else "$noteContent\n$initialSharedText"
+        }
+        if (initialSharedImageUris.isNotEmpty()) {
+            processSelectedUris(initialSharedImageUris)
+        }
+        if (autoLaunchCamera) {
+            launchCameraCapture()
         }
     }
 
@@ -533,20 +605,28 @@ private fun QuickNoteSheetBody(
                         color = colors.inkSecondary
                     )
                     if (attachedPhotos.size < 9) {
-                        TextButton(
-                            onClick = {
-                                galleryLauncher.launch(arrayOf("image/*"))
-                            },
-                            contentPadding = PaddingValues(0.dp)
-                        ) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_photo_library),
-                                contentDescription = "装裱相纸",
-                                tint = colors.accentSmallText,
-                                modifier = Modifier.size(13.dp)
-                            )
-                            Spacer(modifier = Modifier.width(3.dp))
-                            Text(stringResource(R.string.quick_note_mount_paper), fontSize = 12.sp, color = colors.accentSmallText)
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(
+                                onClick = launchCameraCapture,
+                                contentPadding = PaddingValues(0.dp)
+                            ) {
+                                Text("拍一张", fontSize = 12.sp, color = colors.accentSmallText)
+                            }
+                            TextButton(
+                                onClick = {
+                                    galleryLauncher.launch(arrayOf("image/*"))
+                                },
+                                contentPadding = PaddingValues(0.dp)
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_photo_library),
+                                    contentDescription = "装裱相纸",
+                                    tint = colors.accentSmallText,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text(stringResource(R.string.quick_note_mount_paper), fontSize = 12.sp, color = colors.accentSmallText)
+                            }
                         }
                     }
                 }
@@ -576,22 +656,28 @@ private fun QuickNoteSheetBody(
                             Box(
                                 modifier = Modifier
                                     .align(Alignment.TopEnd)
-                                    .padding(3.dp)
-                                    .size(20.dp)
-                                    .clip(CircleShape)
-                                    .background(colors.inverseSurface.copy(alpha = 0.75f))
+                                    .size(48.dp)
                                     .clickable {
                                         runCatching { photo.savedFile.delete() }
                                         attachedPhotos = attachedPhotos.filterIndexed { i, _ -> i != idx }
                                     },
-                                contentAlignment = Alignment.Center
+                                contentAlignment = Alignment.TopEnd
                             ) {
-                                Icon(
-                                    imageVector = com.looseleaf.app.ui.components.FolioGlyphs.Close,
-                                    contentDescription = stringResource(R.string.quick_note_sheet_contentDescription_02),
-                                    tint = colors.inverseInk,
-                                    modifier = Modifier.size(12.dp)
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .padding(4.dp)
+                                        .size(22.dp)
+                                        .clip(CircleShape)
+                                        .background(colors.inverseSurface.copy(alpha = 0.78f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = com.looseleaf.app.ui.components.FolioGlyphs.Close,
+                                        contentDescription = stringResource(R.string.quick_note_sheet_contentDescription_02),
+                                        tint = colors.inverseInk,
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                }
                             }
                             Box(
                                 modifier = Modifier
@@ -659,6 +745,17 @@ private fun QuickNoteSheetBody(
                             color = colors.inkMuted
                         )
                     }
+                    Text(
+                        text = "拍一张",
+                        style = com.looseleaf.app.theme.ArchiveTextStyles.meta,
+                        color = colors.accentSmallText,
+                        modifier = Modifier
+                            .clip(com.looseleaf.app.theme.ArchiveShapes.full)
+                            .background(colors.archiveCard)
+                            .clickable(enabled = !isProcessingPhoto) { launchCameraCapture() }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
                     Icon(
                         imageVector = com.looseleaf.app.ui.components.FolioGlyphs.Plus,
                         contentDescription = null,

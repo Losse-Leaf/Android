@@ -8,6 +8,8 @@ import android.location.Geocoder
 import android.location.Location
 import android.location.LocationManager
 import android.os.Build
+import android.os.CancellationSignal
+import android.os.Looper
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -74,7 +76,7 @@ object LocationHelper {
         val location = if (isStale) {
             // 单次定位可能永远等不到回调（室内 / GPS 未锁定），必须设超时
             withTimeoutOrNull(LOCATION_TIMEOUT_MS) {
-                requestSingleLocationUpdate(locationManager)
+                requestSingleLocationUpdate(context, locationManager)
             } ?: lastKnown
         } else {
             lastKnown
@@ -113,7 +115,10 @@ object LocationHelper {
     }
 
     @Suppress("DEPRECATION")
-    private suspend fun requestSingleLocationUpdate(locationManager: LocationManager): Location? =
+    private suspend fun requestSingleLocationUpdate(
+        context: Context,
+        locationManager: LocationManager
+    ): Location? =
         suspendCancellableCoroutine { cont ->
             try {
                 val provider = when {
@@ -123,6 +128,19 @@ object LocationHelper {
                 }
                 if (provider == null) {
                     cont.resume(null)
+                    return@suspendCancellableCoroutine
+                }
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val cancelSignal = CancellationSignal()
+                    cont.invokeOnCancellation { cancelSignal.cancel() }
+                    locationManager.getCurrentLocation(
+                        provider,
+                        cancelSignal,
+                        ContextCompat.getMainExecutor(context)
+                    ) { loc ->
+                        if (cont.isActive) cont.resume(loc)
+                    }
                     return@suspendCancellableCoroutine
                 }
 
@@ -138,7 +156,7 @@ object LocationHelper {
                     override fun onProviderDisabled(p: String) {}
                 }
 
-                locationManager.requestSingleUpdate(provider, listener, null)
+                locationManager.requestSingleUpdate(provider, listener, Looper.getMainLooper())
                 cont.invokeOnCancellation {
                     try {
                         locationManager.removeUpdates(listener)

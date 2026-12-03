@@ -1,10 +1,12 @@
 package com.looseleaf.app
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.core.content.IntentCompat
 import com.looseleaf.app.ui.components.ArchiveToastHost
 import com.looseleaf.app.ui.components.ArchiveToastManager
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -109,7 +111,60 @@ class MainActivity : FragmentActivity() {
     // MOB-P0-09：外观模式提升为 Activity 字段级状态，
     // 这样回调可以做成「稳定引用」，MainContent 才有机会跳过重组。
     private val appearanceModeState = mutableStateOf(AppearanceMode.SYSTEM)
+    private val highContrastState = mutableStateOf(false)
     private val isPairedState = mutableStateOf(false)
+    private val openUpcomingInstallmentsTokenState = mutableIntStateOf(0)
+    private val externalQuickNoteTokenState = mutableIntStateOf(0)
+    private val externalQuickNoteCameraState = mutableStateOf(false)
+    private val externalSharedTextState = mutableStateOf<String?>(null)
+    private val externalSharedUrisState = mutableStateOf<List<Uri>>(emptyList())
+
+    private fun consumeIncomingIntent(incoming: Intent?) {
+        if (incoming == null) return
+        val action = incoming.action
+        if (action == Intent.ACTION_SEND || action == Intent.ACTION_SEND_MULTIPLE) {
+            val sharedText = incoming.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotBlank() }
+            val uris = buildList {
+                if (action == Intent.ACTION_SEND) {
+                    IntentCompat.getParcelableExtra(incoming, Intent.EXTRA_STREAM, Uri::class.java)?.let(::add)
+                } else {
+                    IntentCompat.getParcelableArrayListExtra(incoming, Intent.EXTRA_STREAM, Uri::class.java)
+                        ?.let(::addAll)
+                }
+            }
+            if (sharedText != null || uris.isNotEmpty()) {
+                requestedRouteState.value = "stream"
+                externalSharedTextState.value = sharedText
+                externalSharedUrisState.value = uris
+                externalQuickNoteCameraState.value = false
+                externalQuickNoteTokenState.intValue += 1
+            }
+            return
+        }
+
+        incoming.getStringExtra("shortcut_route")?.takeIf { it.isNotBlank() }?.let {
+            requestedRouteState.value = it
+        }
+        if (incoming.getBooleanExtra("open_installments", false)) {
+            requestedRouteState.value = "ledger"
+            openUpcomingInstallmentsTokenState.intValue += 1
+        }
+        when (incoming.getStringExtra("shortcut_action")) {
+            "quick_note" -> {
+                requestedRouteState.value = "stream"
+                externalQuickNoteCameraState.value = false
+                externalQuickNoteTokenState.intValue += 1
+            }
+            "quick_camera" -> {
+                requestedRouteState.value = "stream"
+                externalQuickNoteCameraState.value = true
+                externalQuickNoteTokenState.intValue += 1
+            }
+        }
+        incoming.data?.toString()?.takeIf { it.startsWith("looseleaf://") }?.let {
+            pendingDeepLinkPayloadState.value = it
+        }
+    }
 
     /**
      * 生物识别门禁状态必须放在 Activity 字段并用 SnapshotState 暴露给 Compose：
@@ -157,10 +212,7 @@ class MainActivity : FragmentActivity() {
 
         // 只在「首次创建」时消费 Intent：否则旋转屏幕会把用户拽回快捷方式指定的 Tab
         if (savedInstanceState == null) {
-            requestedRouteState.value = intent?.getStringExtra("shortcut_route")
-            intent?.data?.toString()?.takeIf { it.startsWith("looseleaf://") }?.let {
-                pendingDeepLinkPayloadState.value = it
-            }
+            consumeIncomingIntent(intent)
         }
 
         // 「应用整体切后台才重锁」必须监听进程级生命周期：
@@ -177,9 +229,15 @@ class MainActivity : FragmentActivity() {
         // 外观偏好必须在首帧前读到：否则暗房用户冷启动会先闪一下纸色界面。
         // 这里只读普通 SharedPreferences（非加密存储），开销远小于一次主题闪变。
         appearanceModeState.value = credentialStore.appearanceMode
+        highContrastState.value = credentialStore.highContrast
         isPairedState.value = credentialStore.isPaired()
 
         setContent {
+            // 首帧就绪后回报系统已完全绘制（Baseline Profile / Startup Benchmark 用）
+            LaunchedEffect(Unit) {
+                runCatching { reportFullyDrawn() }
+            }
+
             // MOB-P1-85：待同步与失败计数（供全局离线横幅使用）
             var pendingEventCount by remember { mutableIntStateOf(0) }
             var failedEventCount by remember { mutableIntStateOf(0) }
@@ -203,6 +261,7 @@ class MainActivity : FragmentActivity() {
 
             // 外观三态（AOPT-08c）：跟随系统时由 isSystemInDarkTheme 实时决定
             val appearanceMode by appearanceModeState
+            val highContrast by highContrastState
             val systemInDark = isSystemInDarkTheme()
             val isDarkTheme = when (appearanceMode) {
                 AppearanceMode.SYSTEM -> systemInDark
@@ -218,8 +277,14 @@ class MainActivity : FragmentActivity() {
                     appearanceModeState.value = mode
                 }
             }
+            val onHighContrastChanged: (Boolean) -> Unit = remember {
+                { enabled: Boolean ->
+                    credentialStore.highContrast = enabled
+                    highContrastState.value = enabled
+                }
+            }
 
-            LooseLeafTheme(darkTheme = isDarkTheme) {
+            LooseLeafTheme(darkTheme = isDarkTheme, highContrast = highContrast) {
                 // MOB-P1-60：钳制系统大字体缩放。
                 // 全部字号都用了 sp（会随 fontScale 放大），但布局没有为放大做准备：
                 // 4×3 大键盘（26sp）放大后高度超过固定区 ⇒「记入账本」按钮被挤出屏幕；
@@ -257,7 +322,9 @@ class MainActivity : FragmentActivity() {
                             MainContent(
                                 modifier = Modifier.weight(1f),
                                 isDarkTheme = isDarkTheme,
-                                onAppearanceModeChanged = onAppearanceModeChanged
+                                highContrast = highContrast,
+                                onAppearanceModeChanged = onAppearanceModeChanged,
+                                onHighContrastChanged = onHighContrastChanged
                             )
                         }
 
@@ -280,7 +347,9 @@ class MainActivity : FragmentActivity() {
     private fun MainContent(
         modifier: Modifier = Modifier,
         isDarkTheme: Boolean,
-        onAppearanceModeChanged: (AppearanceMode) -> Unit
+        highContrast: Boolean,
+        onAppearanceModeChanged: (AppearanceMode) -> Unit,
+        onHighContrastChanged: (Boolean) -> Unit
     ) {
         var isPaired by isPairedState
         val currentRouteState = rememberSaveable {
@@ -543,22 +612,12 @@ class MainActivity : FragmentActivity() {
         } else if (!isUnlocked) {
             BiometricLockOverlay(onRequestUnlock = { requestBiometricUnlock() })
         } else {
-            var lastBackPressTime by remember { mutableLongStateOf(0L) }
-
-            // MOB-P2-72：改用 PredictiveBackHandler ——
-            // 系统声明了 enableOnBackInvokedCallback="true"，但旧式 BackHandler
-            // 没有跟手动画，用户看到的是「松手后瞬间跳转」。
-            // PredictiveBackHandler 在 API < 33 上会自动退化为传统 BackHandler，行为一致
-            //
-            // MOB-P2-72 的后续修正（CI 的 lint 门禁把它揪了出来）：activity-compose 1.9
-            // 的回调收的是 **Flow<BackEventCompat>**，而且**必须 collect** ——
-            // 不 collect 的话 AndroidX 会直接抛 "You must collect the progress flow"，
-            // 更糟的是整段逻辑会在**手势刚开始**时就跑一遍（松手前就跳走了），跟手动画也没了。
-            //
-            // 官方推荐的结构：collect 正常结束 = 手势**完成**；抛 CancellationException = 手势**取消**。
-            PredictiveBackHandler { progress ->
+            // 仅在设置页打开或当前不在根首页（散页）时接管返回，根首页完全交由系统执行预测性返回动画
+            PredictiveBackHandler(
+                enabled = showSettings || routeStack.isNotEmpty() || currentRoute != "stream"
+            ) { progress ->
                 try {
-                    progress.collect { /* 手势进度事件：目前不驱动额外动画，只消费掉 */ }
+                    progress.collect { /* 消费预测性手势进度 */ }
                     when {
                         showSettings -> {
                             showSettings = false
@@ -569,18 +628,27 @@ class MainActivity : FragmentActivity() {
                         currentRoute != "stream" -> {
                             currentRouteState.value = "stream"
                         }
-                        else -> {
-                            val now = System.currentTimeMillis()
-                            if (now - lastBackPressTime < 2000L) {
-                                finish()
-                            } else {
-                                lastBackPressTime = now
-                                ArchiveToastManager.show("再按一次退出散页")
-                            }
-                        }
                     }
                 } catch (e: CancellationException) {
                     throw e
+                }
+            }
+
+            var streamScrollToTopTrigger by remember { mutableIntStateOf(0) }
+            var ledgerScrollToTopTrigger by remember { mutableIntStateOf(0) }
+            var openUpcomingInstallmentsToken by openUpcomingInstallmentsTokenState
+            val extQuickNoteToken by externalQuickNoteTokenState
+            val extQuickNoteCamera by externalQuickNoteCameraState
+            val extSharedText by externalSharedTextState
+            val extSharedUris by externalSharedUrisState
+
+            val onRouteReselected: (String) -> Unit = remember {
+                { route ->
+                    if (route == "stream") {
+                        streamScrollToTopTrigger += 1
+                    } else {
+                        ledgerScrollToTopTrigger += 1
+                    }
                 }
             }
 
@@ -675,6 +743,8 @@ class MainActivity : FragmentActivity() {
                     SettingsHost(
                         appearanceMode = appearanceModeState.value,
                         onAppearanceModeChanged = onAppearanceModeChanged,
+                        highContrast = highContrast,
+                        onHighContrastChanged = onHighContrastChanged,
                         onUnpair = {
                             showSettings = false
                             isPaired = false
@@ -688,7 +758,8 @@ class MainActivity : FragmentActivity() {
                         bottomBar = {
                             LooseLeafBottomBar(
                                 currentRoute = currentRoute,
-                                onRouteSelected = onRouteSelected
+                                onRouteSelected = onRouteSelected,
+                                onRouteReselected = onRouteReselected
                             )
                         }
                     ) { innerPadding ->
@@ -711,12 +782,26 @@ class MainActivity : FragmentActivity() {
                                         onOpenWishTarget = onOpenWishTarget,
                                         initialContentFilter = pendingContentFilter,
                                         onContentFilterConsumed = { pendingContentFilter = null },
+                                        scrollToTopTrigger = streamScrollToTopTrigger,
+                                        externalQuickNoteToken = extQuickNoteToken,
+                                        externalQuickNoteCamera = extQuickNoteCamera,
+                                        externalSharedText = extSharedText,
+                                        externalSharedImageUris = extSharedUris,
+                                        onExternalQuickNoteConsumed = {
+                                            externalQuickNoteTokenState.intValue = 0
+                                            externalQuickNoteCameraState.value = false
+                                            externalSharedTextState.value = null
+                                            externalSharedUrisState.value = emptyList()
+                                        },
                                         onOpenSettings = { showSettings = true }
                                     )
                                     "ledger", "wishes" -> LedgerEntry(
                                         isDarkTheme = isDarkTheme,
                                         requestedTab = requestedLedgerTab,
                                         onRequestedTabConsumed = { requestedLedgerTab = null },
+                                        openUpcomingInstallmentsToken = openUpcomingInstallmentsToken,
+                                        onUpcomingInstallmentsConsumed = { openUpcomingInstallmentsToken = 0 },
+                                        scrollToTopTrigger = ledgerScrollToTopTrigger,
                                         wishlistTabContent = { tabMod ->
                                             WishesList(
                                                 wishes = wishes,
@@ -724,6 +809,7 @@ class MainActivity : FragmentActivity() {
                                                 onEditClick = { editingWish = it },
                                                 onDeleteClick = { deletingWish = it },
                                                 onNewWishClick = { showCreateWishSheet = true },
+                                                scrollToTopTrigger = ledgerScrollToTopTrigger,
                                                 modifier = tabMod
                                             )
                                         },
@@ -753,8 +839,10 @@ class MainActivity : FragmentActivity() {
 
     override fun onResume() {
         super.onResume()
-        runCatching {
-            LedgerModule.ensureAutoLedgerAlive(this, allowStartForegroundService = true)
+        lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching {
+                LedgerModule.ensureAutoLedgerAlive(this@MainActivity, allowStartForegroundService = true)
+            }
         }
     }
 
@@ -767,12 +855,7 @@ class MainActivity : FragmentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        intent.getStringExtra("shortcut_route")?.takeIf { it.isNotBlank() }?.let {
-            requestedRouteState.value = it
-        }
-        intent.data?.toString()?.takeIf { it.startsWith("looseleaf://") }?.let {
-            pendingDeepLinkPayloadState.value = it
-        }
+        consumeIncomingIntent(intent)
     }
 }
 
@@ -790,13 +873,21 @@ private fun OfflineBanner(
     val context = LocalContext.current
     val colors = LooseLeafTheme.colors
     var isOnline by remember { mutableStateOf(isNetworkAvailable(context)) }
+    val mainHandler = remember { android.os.Handler(android.os.Looper.getMainLooper()) }
 
     DisposableEffect(context) {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) { isOnline = true }
-            override fun onLost(network: Network) { isOnline = isNetworkAvailable(context) }
-            override fun onUnavailable() { isOnline = false }
+            override fun onAvailable(network: Network) {
+                mainHandler.post { isOnline = true }
+            }
+            override fun onLost(network: Network) {
+                val available = isNetworkAvailable(context)
+                mainHandler.post { isOnline = available }
+            }
+            override fun onUnavailable() {
+                mainHandler.post { isOnline = false }
+            }
         }
         runCatching { cm?.registerDefaultNetworkCallback(callback) }
         onDispose { runCatching { cm?.unregisterNetworkCallback(callback) } }
@@ -870,11 +961,13 @@ private fun isNetworkAvailable(context: Context): Boolean {
 @Composable
 fun LooseLeafBottomBar(
     currentRoute: String,
-    onRouteSelected: (String) -> Unit
+    onRouteSelected: (String) -> Unit,
+    onRouteReselected: ((String) -> Unit)? = null
 ) {
     SpineBottomBar(
         currentRoute = currentRoute,
-        onRouteSelected = onRouteSelected
+        onRouteSelected = onRouteSelected,
+        onRouteReselected = onRouteReselected
     )
 }
 

@@ -145,6 +145,14 @@ fun StreamScreen(
     /** 外部指定初始内容筛选 */
     initialContentFilter: Set<String>? = null,
     onContentFilterConsumed: (() -> Unit)? = null,
+    /** 再次点按底栏当前 Tab 触发的平滑回顶计数器 */
+    scrollToTopTrigger: Int = 0,
+    /** 桌面快捷方式 / 系统分享直达速记抽屉 */
+    externalQuickNoteToken: Int = 0,
+    externalQuickNoteCamera: Boolean = false,
+    externalSharedText: String? = null,
+    externalSharedImageUris: List<android.net.Uri> = emptyList(),
+    onExternalQuickNoteConsumed: (() -> Unit)? = null,
     /** 顶栏设置入口 */
     onOpenSettings: (() -> Unit)? = null
 ) {
@@ -200,10 +208,10 @@ fun StreamScreen(
 
     // 钢笔尖 FAB 随列表滚动方向动态展开与收缩（向下滚动收缩淡出，向上滚动或停止恢复）
     var isFabExpanded by rememberSaveable { mutableStateOf(true) }
-    var lastFirstVisibleItemIndex by remember { mutableIntStateOf(0) }
-    var lastFirstVisibleItemScrollOffset by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(listState) {
+        var lastFirstVisibleItemIndex = 0
+        var lastFirstVisibleItemScrollOffset = 0
         snapshotFlow {
             Triple(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset, listState.isScrollInProgress)
         }.collect { (index, offset, _) ->
@@ -227,17 +235,9 @@ fun StreamScreen(
     // 失败事件处置抽屉（单条重试 / 全部重试）
     var showFailedEventsSheet by remember { mutableStateOf(false) }
 
-
-    // ============================================================
-    // 刊头收起：嵌套滚动驱动（exitUntilCollapsed 语义）
-    // ============================================================
-    // 原实现按列表滚动距离推算刊头高度，但刊头在列表外部，收起时会把视口再顶上去，
-    // 内容以两倍速度上移。现在由嵌套滚动先「吃掉」上滑距离收起刊头，收满后才交给列表；
-    // 下拉时只有列表已在顶部才展开刊头（在下拉刷新之前处理）。松手后吸附到最近的端点。
     val mastheadDensity = androidx.compose.ui.platform.LocalDensity.current
-    // 可收起高度 = 刊头展开区的实测高度（由 StreamCoverHeader 回报），首帧前用 56dp 兜底
     var mastheadRangePx by remember { mutableStateOf(with(mastheadDensity) { 56.dp.toPx() }) }
-    var mastheadOffsetPx by rememberSaveable { mutableStateOf(0f) }
+    val mastheadOffsetState = rememberSaveable { mutableFloatStateOf(0f) }
     val mastheadScroll = remember(listState) {
         object : NestedScrollConnection {
             override fun onPreScroll(available: androidx.compose.ui.geometry.Offset, source: NestedScrollSource): androidx.compose.ui.geometry.Offset {
@@ -247,17 +247,17 @@ fun StreamScreen(
                 val listAtTop = listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
                 val shouldHandle = dy < 0f || (dy > 0f && listAtTop)
                 if (!shouldHandle) return androidx.compose.ui.geometry.Offset.Zero
-                val old = mastheadOffsetPx
+                val old = mastheadOffsetState.floatValue
                 val next = (old + dy).coerceIn(-range, 0f)
-                mastheadOffsetPx = next
+                mastheadOffsetState.floatValue = next
                 return androidx.compose.ui.geometry.Offset(0f, next - old)
             }
         }
     }
-    val coverCollapseFraction by remember {
-        derivedStateOf {
+    val coverCollapseFractionProvider: () -> Float = remember {
+        {
             val range = mastheadRangePx
-            if (range <= 0f) 0f else (-mastheadOffsetPx / range).coerceIn(0f, 1f)
+            if (range <= 0f) 0f else (-mastheadOffsetState.floatValue / range).coerceIn(0f, 1f)
         }
     }
     // 松手吸附：滚动一停就把半收起的刊头送到最近的端点；新一轮滚动会取消进行中的吸附
@@ -265,7 +265,7 @@ fun StreamScreen(
         snapshotFlow { listState.isScrollInProgress }
             .collectLatest { scrolling ->
                 if (scrolling) return@collectLatest
-                val current = mastheadOffsetPx
+                val current = mastheadOffsetState.floatValue
                 val range = mastheadRangePx
                 if (current == 0f || current <= -range) return@collectLatest
                 val listAtTop = listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
@@ -274,15 +274,35 @@ fun StreamScreen(
                     initialValue = current,
                     targetValue = target,
                     animationSpec = ArchiveMotion.glide()
-                ) { value, _ -> mastheadOffsetPx = value }
+                ) { value, _ -> mastheadOffsetState.floatValue = value }
             }
+    }
+
+    LaunchedEffect(scrollToTopTrigger) {
+        if (scrollToTopTrigger > 0) {
+            mastheadOffsetState.floatValue = 0f
+            listState.animateScrollToItem(0)
+        }
+    }
+
+    var activeCameraQuickNote by remember { mutableStateOf(false) }
+    var activeSharedText by remember { mutableStateOf<String?>(null) }
+    var activeSharedUris by remember { mutableStateOf<List<android.net.Uri>>(emptyList()) }
+    LaunchedEffect(externalQuickNoteToken) {
+        if (externalQuickNoteToken > 0) {
+            activeCameraQuickNote = externalQuickNoteCamera
+            activeSharedText = externalSharedText
+            activeSharedUris = externalSharedImageUris
+            showQuickNoteDialog = true
+            onExternalQuickNoteConsumed?.invoke()
+        }
     }
 
     // 单条档案详情与编辑弹窗状态
     var detailDialogEntry by remember { mutableStateOf<LifeEntry?>(null) }
 
     val selectEntry = remember { { entry: LifeEntry -> detailDialogEntry = entry } }
-    var lightboxPhoto by remember { mutableStateOf<Pair<String, String?>?>(null) }
+    var lightboxPhoto by remember { mutableStateOf<LightboxPayload?>(null) }
 
     // 更新检查：整个进程只查一次，失败静默（避免每次切 Tab 都打 GitHub API）
     LaunchedEffect(Unit) {
@@ -455,40 +475,50 @@ fun StreamScreen(
         }
     }
 
-    // 3) 滚动接近底部 → 加载下一页
+    // 3) 滚动接近底部 → 加载下一页（比较可见下标与 LazyColumn 实际总项数，避免 stickyHeader 干扰，且不再跑冗余 COUNT）
     LaunchedEffect(listState) {
-        snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }
-            .collect { lastVisible ->
-                // loadedEntries 为空时首屏加载与这里会同时取第 1 页，导致整页重复。
-                if (
-                    loadedEntries.isNotEmpty() &&
-                    !isRefreshingWindow &&
-                    hasMore && !isLoadingMore && !loadMoreFailed && lastVisible >= loadedEntries.size - 6
-                ) {
-                    isLoadingMore = true
-                    val generation = windowGeneration
-                    try {
-                        val more = loadWindow(loadedEntries.size, STREAM_PAGE_SIZE).entries
-                        if (generation != windowGeneration) {
-                            return@collect
-                        }
-                        if (more.isNotEmpty()) {
-                            // 增量追加：只算新页的行，旧行对象原样复用
-                            loadedEntries.addAll(more)
-                            streamRows.addAll(rowsBuilder.append(more))
-                            streamRowsVersion++
-                        }
-                        hasMore = more.isNotEmpty()
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        Log.w("StreamScreen", "加载更多数据失败: ${e.message}")
-                        loadMoreFailed = true
-                    } finally {
-                        isLoadingMore = false
+        snapshotFlow {
+            val layout = listState.layoutInfo
+            (layout.visibleItemsInfo.lastOrNull()?.index ?: 0) to layout.totalItemsCount
+        }.collect { (lastVisible, totalItems) ->
+            if (
+                loadedEntries.isNotEmpty() &&
+                totalItems > 0 &&
+                !isRefreshingWindow &&
+                hasMore && !isLoadingMore && !loadMoreFailed && lastVisible >= totalItems - 6
+            ) {
+                isLoadingMore = true
+                val generation = windowGeneration
+                try {
+                    val more = withContext(Dispatchers.IO) {
+                        syncManager.loadStreamPageFiltered(
+                            categories = filterCriteria.categories,
+                            year = filterCriteria.year,
+                            month = filterCriteria.month,
+                            contents = filterCriteria.contents,
+                            offset = loadedEntries.size,
+                            limit = STREAM_PAGE_SIZE
+                        )
                     }
+                    if (generation != windowGeneration) {
+                        return@collect
+                    }
+                    if (more.isNotEmpty()) {
+                        loadedEntries.addAll(more)
+                        streamRows.addAll(rowsBuilder.append(more))
+                        streamRowsVersion++
+                    }
+                    hasMore = more.size >= STREAM_PAGE_SIZE && loadedEntries.size < totalCount
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w("StreamScreen", "加载更多数据失败: ${e.message}")
+                    loadMoreFailed = true
+                } finally {
+                    isLoadingMore = false
                 }
             }
+        }
     }
 
     // 4) 行模型装配已并入上面的增量路径（AND-2），不再有「loadedEntries 变化 → 全量 mapIndexed」。
@@ -525,7 +555,7 @@ fun StreamScreen(
             ) {
             // 顶栏：本子封面条 (Collapsible Book Cover Header)
             StreamCoverHeader(
-                collapseFraction = coverCollapseFraction,
+                collapseFractionProvider = coverCollapseFractionProvider,
                 activeFilterCount = filterCriteria.activeCount,
                 onFilterClick = { showFilterSheet = true },
                 onSearchClick = { showSearchDialog = true },
@@ -544,9 +574,9 @@ fun StreamScreen(
                     val range = h.toFloat()
                     if (range > 0f && range != mastheadRangePx) {
                         // 字号或方向变化导致展开区高度改变时，保持当前收起比例
-                        val ratio = if (mastheadRangePx > 0f) mastheadOffsetPx / mastheadRangePx else 0f
+                        val ratio = if (mastheadRangePx > 0f) mastheadOffsetState.floatValue / mastheadRangePx else 0f
                         mastheadRangePx = range
-                        mastheadOffsetPx = (ratio * range).coerceIn(-range, 0f)
+                        mastheadOffsetState.floatValue = (ratio * range).coerceIn(-range, 0f)
                     }
                 }
             )
@@ -652,12 +682,12 @@ fun StreamScreen(
     // 这样 StreamEntryCard 的参数保持稳定，任意一项状态变化都不会牵连整屏重组。
     val onEntryClick = remember { { entry: LifeEntry -> detailDialogEntry = entry } }
     val onEntryDelete = remember { { entry: LifeEntry -> entryToDelete = entry } }
-    val onPhotoClick = remember { { url: String, meta: String? -> lightboxPhoto = url to meta } }
+    val onPhotoClick = remember { { payload: LightboxPayload -> lightboxPhoto = payload } }
 
     // 切换筛选后滚回顶部
     LaunchedEffect(filterCriteria) {
         listState.scrollToItem(0)
-        mastheadOffsetPx = 0f
+        mastheadOffsetState.floatValue = 0f
     }
 
             // 时间流列表：封面区下方直接接列表，间距 16dp 由 LazyColumn contentPadding.top 提供
@@ -938,14 +968,23 @@ fun StreamScreen(
                                                 isLoadingMore = true
                                                 val generation = windowGeneration
                                                 try {
-                                                    val more = loadWindow(loadedEntries.size, STREAM_PAGE_SIZE).entries
+                                                    val more = withContext(Dispatchers.IO) {
+                                                        syncManager.loadStreamPageFiltered(
+                                                            categories = filterCriteria.categories,
+                                                            year = filterCriteria.year,
+                                                            month = filterCriteria.month,
+                                                            contents = filterCriteria.contents,
+                                                            offset = loadedEntries.size,
+                                                            limit = STREAM_PAGE_SIZE
+                                                        )
+                                                    }
                                                     if (generation != windowGeneration) return@launch
                                                     if (more.isNotEmpty()) {
                                                         loadedEntries.addAll(more)
                                                         streamRows.addAll(rowsBuilder.append(more))
                                                         streamRowsVersion++
                                                     }
-                                                    hasMore = more.isNotEmpty()
+                                                    hasMore = more.size >= STREAM_PAGE_SIZE && loadedEntries.size < totalCount
                                                 } catch (e: CancellationException) {
                                                     throw e
                                                 } catch (e: Exception) {
@@ -1025,8 +1064,8 @@ fun StreamScreen(
                 onDelete = {
                     entryToDelete = activeEntry
                 },
-                onPhotoClick = { url, meta ->
-                    lightboxPhoto = url to meta
+                onPhotoClick = { payload ->
+                    lightboxPhoto = payload
                 }
             )
         }
@@ -1110,11 +1149,12 @@ fun StreamScreen(
             )
         }
 
-        // 全屏照片灯箱
-        lightboxPhoto?.let { (url, meta) ->
+        // 全屏照片灯箱（多图 HorizontalPager）
+        lightboxPhoto?.let { payload ->
             ArchiveLightboxViewer(
-                imageUrl = url,
-                metadataText = meta,
+                imageUrls = payload.urls,
+                initialIndex = payload.initialIndex,
+                metadataTexts = payload.metas,
                 onDismiss = { lightboxPhoto = null }
             )
         }
@@ -1138,10 +1178,23 @@ fun StreamScreen(
         // 随手写散页与图文装裱底抽信笺
         if (showQuickNoteDialog) {
             QuickNoteSheet(
-                onDismiss = { showQuickNoteDialog = false },
+                onDismiss = {
+                    showQuickNoteDialog = false
+                    activeCameraQuickNote = false
+                    activeSharedText = null
+                    activeSharedUris = emptyList()
+                },
                 syncManager = syncManager,
                 apiClient = apiClient,
-                onSuccess = { showQuickNoteDialog = false }
+                onSuccess = {
+                    showQuickNoteDialog = false
+                    activeCameraQuickNote = false
+                    activeSharedText = null
+                    activeSharedUris = emptyList()
+                },
+                autoLaunchCamera = activeCameraQuickNote,
+                initialSharedText = activeSharedText,
+                initialSharedImageUris = activeSharedUris
             )
         }
     }

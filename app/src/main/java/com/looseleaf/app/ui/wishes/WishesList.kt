@@ -71,10 +71,17 @@ internal fun WishesList(
     onEditClick: (Wish) -> Unit,
     onDeleteClick: (Wish) -> Unit,
     onNewWishClick: () -> Unit = {},
+    scrollToTopTrigger: Int = 0,
     listState: LazyListState? = null,
     modifier: Modifier = Modifier
 ) {
     val actualListState = listState ?: rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
+
+    androidx.compose.runtime.LaunchedEffect(scrollToTopTrigger) {
+        if (scrollToTopTrigger > 0) {
+            actualListState.animateScrollToItem(0)
+        }
+    }
 
     if (wishes.isEmpty()) {
         ArchiveEmptyState(

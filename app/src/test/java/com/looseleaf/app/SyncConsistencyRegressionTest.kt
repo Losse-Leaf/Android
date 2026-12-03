@@ -5,11 +5,19 @@ import androidx.test.core.app.ApplicationProvider
 import com.looseleaf.app.data.local.AppDatabase
 import com.looseleaf.app.data.local.CachedEntryEntity
 import com.looseleaf.app.data.local.OutboxEventEntity
+import com.looseleaf.app.data.sync.OfflineMediaEntryPayload
+import com.looseleaf.app.data.sync.OfflineMediaFileItem
 import com.looseleaf.app.data.sync.OutboxSyncWorker
 import com.looseleaf.app.data.sync.SyncManager
+import com.looseleaf.app.data.sync.SyncMerger
+import com.looseleaf.app.model.CreateEntryRequest
+import com.looseleaf.app.model.LifeEntry
 import com.looseleaf.app.utils.FormatUtils
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -18,6 +26,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.io.File
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 
@@ -163,5 +172,176 @@ class SyncConsistencyRegressionTest {
             "未用满页数时仍可继续翻页",
             SyncManager.paginationExceeded(reachedEnd = false, pages = 199, maxPages = 200)
         )
+    }
+
+    @Test
+    fun `增量与全量合并不得覆盖本地 PENDING_UPDATE 与 PENDING_CREATE 行`() = runBlocking {
+        val json = Json { ignoreUnknownKeys = true; encodeDefaults = false }
+        val pendingCreateId = db.entryDao().insert(
+            CachedEntryEntity(
+                localId = 0L,
+                serverId = null,
+                title = "离线新建草稿",
+                content = "尚未上传的正文",
+                occurredAt = "2026-12-01T10:00:00+08:00",
+                syncStatus = SyncManager.STATUS_PENDING_CREATE
+            )
+        )
+        val pendingUpdateId = db.entryDao().insert(
+            CachedEntryEntity(
+                localId = 0L,
+                serverId = 77L,
+                title = "本地修改标题",
+                content = "本地修改正文",
+                occurredAt = "2026-12-01T11:00:00+08:00",
+                syncStatus = SyncManager.STATUS_PENDING_UPDATE
+            )
+        )
+
+        val remote = listOf(
+            LifeEntry(
+                id = 77L,
+                type = "life",
+                title = "服务端旧标题",
+                content = "服务端旧正文",
+                occurredAt = "2026-12-01T11:00:00+08:00",
+                updatedAt = "2026-12-01T11:00:00+08:00",
+                attachments = emptyList()
+            ),
+            LifeEntry(
+                id = 88L,
+                type = "life",
+                title = "远端新散页",
+                content = "正常落库",
+                occurredAt = "2026-12-01T12:00:00+08:00",
+                updatedAt = "2026-12-01T12:00:00+08:00",
+                attachments = emptyList()
+            )
+        )
+
+        SyncMerger.upsertEntriesWithFreshIndex(db, remote, json)
+        val indexMap = db.entryDao().getEntrySyncIndex().mapNotNull { i -> i.serverId?.let { it to i } }.toMap()
+        SyncMerger.finalizeFullEntries(db, setOf(88L), indexMap)
+
+        val afterCreate = db.entryDao().getEntryByLocalId(pendingCreateId)!!
+        val afterUpdate = db.entryDao().getEntryByLocalId(pendingUpdateId)!!
+        assertEquals("离线新建草稿", afterCreate.title)
+        assertEquals("本地修改标题", afterUpdate.title)
+        assertEquals("本地修改正文", afterUpdate.content)
+        assertEquals(SyncManager.STATUS_PENDING_UPDATE, afterUpdate.syncStatus)
+        assertEquals("远端新散页", db.entryDao().getEntryByServerId(88L)?.title)
+    }
+
+    @Test
+    fun `放弃失败的 media_entry 发件箱事件会同步删除本地暂存图片文件`() = runBlocking {
+        val json = Json { ignoreUnknownKeys = true; encodeDefaults = false }
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val stagedDir = File(context.filesDir, "outbox_media").apply { mkdirs() }
+        val stagedFile = File(stagedDir, "failed_orphan_test.jpg").apply { writeBytes(byteArrayOf(9, 8, 7)) }
+        assertTrue(stagedFile.exists())
+
+        val entryLocalId = db.entryDao().insert(
+            CachedEntryEntity(
+                localId = 0L,
+                serverId = null,
+                title = "失败图文",
+                content = "待清理",
+                occurredAt = "2026-12-01T10:00:00+08:00",
+                syncStatus = SyncManager.STATUS_PENDING_CREATE
+            )
+        )
+        val mediaPayload = OfflineMediaEntryPayload(
+            localImageFilePath = stagedFile.absolutePath,
+            files = listOf(OfflineMediaFileItem(filePath = stagedFile.absolutePath)),
+            req = CreateEntryRequest(
+                type = "life",
+                title = "失败图文",
+                content = "待清理",
+                occurredAt = "2026-12-01T10:00:00+08:00"
+            )
+        )
+        db.outboxDao().insert(
+            OutboxEventEntity(
+                eventId = "ev-failed-media-1",
+                entityType = "media_entry",
+                action = "CREATE",
+                payload = json.encodeToString(mediaPayload),
+                localTargetId = entryLocalId,
+                failedAt = FormatUtils.beijingNowIsoString(),
+                lastError = "模拟永久失败"
+            )
+        )
+
+        val discarded = SyncManager.discardFailedEventsInDb(db, json)
+        assertTrue(discarded)
+        assertFalse("本地暂存相纸文件必须随失败事件一起删除", stagedFile.exists())
+        assertNull(db.entryDao().getEntryByLocalId(entryLocalId))
+        assertNull(db.outboxDao().findEventById("ev-failed-media-1"))
+    }
+
+    @Test
+    fun `EntryDao isFailed 筛选仅匹配 entry 与 media_entry，不与同 localTargetId 的 wish 失败事件串线`() = runBlocking {
+        val sharedId = 55L
+        val healthyEntryId = db.entryDao().insert(
+            CachedEntryEntity(
+                localId = sharedId,
+                serverId = 55L,
+                title = "正常散页",
+                content = "不应该被心愿失败误标红",
+                occurredAt = "2026-12-01T10:00:00+08:00",
+                syncStatus = SyncManager.STATUS_SYNCED
+            )
+        )
+        val failedEntryId = db.entryDao().insert(
+            CachedEntryEntity(
+                localId = 56L,
+                serverId = 56L,
+                title = "同步失败散页",
+                content = "应该命中 isFailed",
+                occurredAt = "2026-12-01T11:00:00+08:00",
+                syncStatus = SyncManager.STATUS_PENDING_UPDATE
+            )
+        )
+
+        // 插入一个 local_target_id 与 healthyEntryId 相同的失败 wish 事件，以及一个真正的 failed entry 事件
+        db.outboxDao().insert(
+            OutboxEventEntity(
+                eventId = "ev-failed-wish-55",
+                entityType = "wish",
+                action = "UPDATE",
+                payload = "{}",
+                localTargetId = healthyEntryId,
+                failedAt = FormatUtils.beijingNowIsoString(),
+                lastError = "wish failed"
+            )
+        )
+        db.outboxDao().insert(
+            OutboxEventEntity(
+                eventId = "ev-failed-entry-56",
+                entityType = "entry",
+                action = "UPDATE",
+                payload = "{}",
+                localTargetId = failedEntryId,
+                failedAt = FormatUtils.beijingNowIsoString(),
+                lastError = "entry failed"
+            )
+        )
+
+        val failedEntries = db.entryDao().getEntriesPageFiltered(
+            startIso = null,
+            endIso = null,
+            monthOnly = null,
+            hasCategories = false,
+            includeDaily = false,
+            includeWish = false,
+            includeGallery = false,
+            galleryCategories = listOf("\u0000"),
+            hasImage = false,
+            isPending = false,
+            isFailed = true,
+            limit = 50,
+            offset = 0
+        )
+        assertEquals(listOf(failedEntryId), failedEntries.map { it.localId })
     }
 }

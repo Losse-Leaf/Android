@@ -22,6 +22,32 @@ data class DayCountRow(
     val count: Int
 )
 
+/**
+ * 将 (year, month) 筛选维度转换成左闭右开的北京时间 ISO-8601 区间，
+ * 以便命中 `index_cached_entries_occurred_at` B-Tree 索引，避免 `substr(...)` 全表扫描。
+ */
+object EntryDateRange {
+    fun yearBounds(year: Int): Pair<String, String> =
+        "%04d-01-01T00:00:00+08:00".format(java.util.Locale.US, year) to
+            "%04d-01-01T00:00:00+08:00".format(java.util.Locale.US, year + 1)
+
+    fun bounds(year: Int?, month: Int?): Triple<String?, String?, String?> {
+        if (year != null && month != null) {
+            val ym = java.time.YearMonth.of(year, month)
+            val start = "%04d-%02d-01T00:00:00+08:00".format(java.util.Locale.US, ym.year, ym.monthValue)
+            val next = ym.plusMonths(1)
+            val end = "%04d-%02d-01T00:00:00+08:00".format(java.util.Locale.US, next.year, next.monthValue)
+            return Triple(start, end, null)
+        }
+        if (year != null) {
+            val (start, end) = yearBounds(year)
+            return Triple(start, end, null)
+        }
+        val monthOnly = month?.let { "%02d".format(java.util.Locale.US, it) }
+        return Triple(null, null, monthOnly)
+    }
+}
+
 @Dao
 interface EntryDao {
     @Query("SELECT * FROM cached_entries WHERE sync_status != 'PENDING_DELETE' ORDER BY occurred_at DESC")
@@ -87,7 +113,8 @@ interface EntryDao {
      */
     @Query(
         "SELECT * FROM cached_entries WHERE sync_status != 'PENDING_DELETE' " +
-            "AND (:year IS NULL OR substr(occurred_at, 1, 4) = :year) " +
+            "AND (:startIso IS NULL OR occurred_at >= :startIso) " +
+            "AND (:endIso IS NULL OR occurred_at < :endIso) " +
             "AND (" +
             "  :filter = 'all' " +
             "  OR (:filter = 'wish' AND (lower(type) = 'wish' OR wish_id > 0)) " +
@@ -97,7 +124,8 @@ interface EntryDao {
     )
     suspend fun getEntriesPage(
         filter: String,
-        year: String?,
+        startIso: String?,
+        endIso: String?,
         limit: Int,
         offset: Int
     ): List<CachedEntryEntity>
@@ -115,7 +143,8 @@ interface EntryDao {
     /** MOB-P1-32：分页列表的总数（用于判断是否还有更多） */
     @Query(
         "SELECT COUNT(*) FROM cached_entries WHERE sync_status != 'PENDING_DELETE' " +
-            "AND (:year IS NULL OR substr(occurred_at, 1, 4) = :year) " +
+            "AND (:startIso IS NULL OR occurred_at >= :startIso) " +
+            "AND (:endIso IS NULL OR occurred_at < :endIso) " +
             "AND (" +
             "  :filter = 'all' " +
             "  OR (:filter = 'wish' AND (lower(type) = 'wish' OR wish_id > 0)) " +
@@ -123,7 +152,7 @@ interface EntryDao {
             "     AND (wish_id IS NULL OR wish_id <= 0))" +
             ")"
     )
-    suspend fun countEntries(filter: String, year: String?): Int
+    suspend fun countEntries(filter: String, startIso: String?, endIso: String?): Int
 
     /**
      * 时间流的**全能组合筛选分页查询**
@@ -138,8 +167,9 @@ interface EntryDao {
         """
         SELECT * FROM cached_entries 
         WHERE sync_status != 'PENDING_DELETE'
-          AND (:year IS NULL OR substr(occurred_at, 1, 4) = :year)
-          AND (:month IS NULL OR substr(occurred_at, 6, 2) = :month)
+          AND (:startIso IS NULL OR occurred_at >= :startIso)
+          AND (:endIso IS NULL OR occurred_at < :endIso)
+          AND (:monthOnly IS NULL OR substr(occurred_at, 6, 2) = :monthOnly)
           AND (
             :hasCategories = 0
             OR (:includeDaily = 1 AND lower(type) IN ('life','daily') AND (wish_id IS NULL OR wish_id <= 0) AND category = '')
@@ -150,15 +180,16 @@ interface EntryDao {
           AND (
             (:isPending = 0 AND :isFailed = 0)
             OR (:isPending = 1 AND sync_status IN ('PENDING_CREATE', 'PENDING_UPDATE', 'PENDING_DELETE'))
-            OR (:isFailed = 1 AND EXISTS (SELECT 1 FROM outbox_events WHERE local_target_id = cached_entries.local_id AND failed_at IS NOT NULL))
+            OR (:isFailed = 1 AND EXISTS (SELECT 1 FROM outbox_events WHERE entity_type IN ('entry', 'media_entry') AND local_target_id = cached_entries.local_id AND failed_at IS NOT NULL))
           )
         ORDER BY occurred_at DESC
         LIMIT :limit OFFSET :offset
         """
     )
     suspend fun getEntriesPageFiltered(
-        year: String?,
-        month: String?,
+        startIso: String?,
+        endIso: String?,
+        monthOnly: String?,
         hasCategories: Boolean,
         includeDaily: Boolean,
         includeWish: Boolean,
@@ -176,8 +207,9 @@ interface EntryDao {
         """
         SELECT COUNT(*) FROM cached_entries 
         WHERE sync_status != 'PENDING_DELETE'
-          AND (:year IS NULL OR substr(occurred_at, 1, 4) = :year)
-          AND (:month IS NULL OR substr(occurred_at, 6, 2) = :month)
+          AND (:startIso IS NULL OR occurred_at >= :startIso)
+          AND (:endIso IS NULL OR occurred_at < :endIso)
+          AND (:monthOnly IS NULL OR substr(occurred_at, 6, 2) = :monthOnly)
           AND (
             :hasCategories = 0
             OR (:includeDaily = 1 AND lower(type) IN ('life','daily') AND (wish_id IS NULL OR wish_id <= 0) AND category = '')
@@ -188,13 +220,14 @@ interface EntryDao {
           AND (
             (:isPending = 0 AND :isFailed = 0)
             OR (:isPending = 1 AND sync_status IN ('PENDING_CREATE', 'PENDING_UPDATE', 'PENDING_DELETE'))
-            OR (:isFailed = 1 AND EXISTS (SELECT 1 FROM outbox_events WHERE local_target_id = cached_entries.local_id AND failed_at IS NOT NULL))
+            OR (:isFailed = 1 AND EXISTS (SELECT 1 FROM outbox_events WHERE entity_type IN ('entry', 'media_entry') AND local_target_id = cached_entries.local_id AND failed_at IS NOT NULL))
           )
         """
     )
     suspend fun countEntriesFiltered(
-        year: String?,
-        month: String?,
+        startIso: String?,
+        endIso: String?,
+        monthOnly: String?,
         hasCategories: Boolean,
         includeDaily: Boolean,
         includeWish: Boolean,
@@ -209,11 +242,11 @@ interface EntryDao {
     @Query(
         """
         SELECT DISTINCT CAST(substr(occurred_at, 6, 2) AS INTEGER) FROM cached_entries
-        WHERE substr(occurred_at, 1, 4) = :year AND sync_status != 'PENDING_DELETE'
+        WHERE occurred_at >= :startIso AND occurred_at < :endIso AND sync_status != 'PENDING_DELETE'
         ORDER BY 1 ASC
         """
     )
-    suspend fun getAvailableMonthsForYear(year: String): List<Int>
+    suspend fun getAvailableMonthsForYear(startIso: String, endIso: String): List<Int>
 
     @Query("SELECT * FROM cached_entries WHERE local_id = :localId LIMIT 1")
     suspend fun getEntryByLocalId(localId: Long): CachedEntryEntity?
@@ -260,6 +293,13 @@ interface EntryDao {
 
     @Query("SELECT local_id, occurred_at FROM cached_entries")
     suspend fun getEntryTimeRows(): List<TimeRow>
+
+    @Query(
+        "SELECT * FROM cached_entries WHERE sync_status != 'PENDING_DELETE' " +
+            "AND (title LIKE :pattern ESCAPE '\\' OR content LIKE :pattern ESCAPE '\\' OR location LIKE :pattern ESCAPE '\\') " +
+            "ORDER BY occurred_at DESC LIMIT :limit"
+    )
+    suspend fun searchLocalEntries(pattern: String, limit: Int = 30): List<CachedEntryEntity>
 
     @Query("UPDATE cached_entries SET occurred_at = :iso WHERE local_id = :localId")
     suspend fun updateEntryOccurredAt(localId: Long, iso: String)
@@ -348,6 +388,9 @@ interface OutboxDao {
 
     @Query("SELECT * FROM outbox_events WHERE failed_at IS NOT NULL ORDER BY failed_at DESC")
     suspend fun getFailedEvents(): List<OutboxEventEntity>
+
+    @Query("SELECT * FROM outbox_events WHERE entity_type = :entityType AND local_target_id = :localTargetId")
+    suspend fun getEventsByTarget(entityType: String, localTargetId: Long): List<OutboxEventEntity>
 
     @Query("SELECT COUNT(*) FROM outbox_events WHERE failed_at IS NULL")
     fun getPendingEventCountFlow(): Flow<Int>
@@ -517,4 +560,11 @@ interface WishDao {
 
     @Query("DELETE FROM cached_wishes")
     suspend fun clearAll()
+
+    @Query(
+        "SELECT * FROM cached_wishes " +
+            "WHERE title LIKE :pattern ESCAPE '\\' OR note LIKE :pattern ESCAPE '\\' OR spec LIKE :pattern ESCAPE '\\' " +
+            "ORDER BY id DESC LIMIT :limit"
+    )
+    suspend fun searchLocalWishes(pattern: String, limit: Int = 20): List<CachedWishEntity>
 }

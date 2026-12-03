@@ -20,8 +20,8 @@ android {
         resourceConfigurations += listOf("zh", "en")
         minSdk = 26
         targetSdk = 35
-        versionCode = 78
-        versionName = "2.5.0"
+        versionCode = 79
+        versionName = "2.6.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -97,7 +97,12 @@ android {
 
     buildTypes {
         debug {
-            signingConfig = signingConfigs.getByName("release")
+            val releaseConfig = signingConfigs.getByName("release")
+            val hasReleaseKeystore = releaseConfig.storeFile?.exists() == true &&
+                !releaseConfig.storePassword.isNullOrBlank()
+            if (hasReleaseKeystore) {
+                signingConfig = releaseConfig
+            }
         }
         release {
             isMinifyEnabled = true
@@ -127,6 +132,10 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+    }
+
+    sourceSets {
+        getByName("test").assets.srcDir("$projectDir/schemas")
     }
 
     packaging {

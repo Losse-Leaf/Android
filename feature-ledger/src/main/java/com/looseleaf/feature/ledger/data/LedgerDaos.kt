@@ -112,6 +112,13 @@ internal interface TransactionDao {
             "AND p.sync_status != 'SYNCED')"
     )
     suspend fun deleteSyncedShadowsOfPending()
+
+    @Query(
+        "SELECT * FROM cached_transactions WHERE sync_status != 'PENDING_DELETE' AND deleted_at IS NULL " +
+            "AND (title LIKE :pattern ESCAPE '\\' OR category LIKE :pattern ESCAPE '\\' OR note LIKE :pattern ESCAPE '\\' OR payment_method LIKE :pattern ESCAPE '\\') " +
+            "ORDER BY occurred_at DESC LIMIT :limit"
+    )
+    suspend fun searchLocalTransactions(pattern: String, limit: Int = 20): List<CachedTransactionEntity>
 }
 
 @Dao

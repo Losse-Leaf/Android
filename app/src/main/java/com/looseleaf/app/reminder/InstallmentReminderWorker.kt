@@ -11,8 +11,10 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
@@ -60,7 +62,7 @@ class InstallmentReminderWorker(
 
         fun enqueuePeriodicWork(context: Context) {
             val credStore = CredentialStore.getInstance(context)
-            if (!credStore.isInstallmentReminderEnabled) {
+            if (!credStore.isInstallmentReminderEnabled || !credStore.isPaired()) {
                 cancelWork(context)
                 return
             }
@@ -72,7 +74,11 @@ class InstallmentReminderWorker(
             }
             val initialDelayMinutes = java.time.Duration.between(nowBeijing, nextTarget).toMinutes().coerceAtLeast(0)
 
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .build()
             val request = PeriodicWorkRequestBuilder<InstallmentReminderWorker>(24, TimeUnit.HOURS)
+                .setConstraints(constraints)
                 .setInitialDelay(initialDelayMinutes, TimeUnit.MINUTES)
                 .build()
             WorkManager.getInstance(context).enqueueUniquePeriodicWork(
@@ -88,7 +94,7 @@ class InstallmentReminderWorker(
 
         suspend fun checkAndNotify(context: Context) = withContext(Dispatchers.IO) {
             val credStore = CredentialStore.getInstance(context)
-            if (!credStore.isInstallmentReminderEnabled) {
+            if (!credStore.isInstallmentReminderEnabled || !credStore.isPaired()) {
                 return@withContext
             }
 
@@ -103,27 +109,23 @@ class InstallmentReminderWorker(
                 }
             }
 
-            try {
-                val apiClient = APIClient.getInstance(context)
-                val items = apiClient.fetchUpcomingInstallmentItems()
-                if (items.isEmpty()) return@withContext
+            val apiClient = APIClient.getInstance(context)
+            val items = apiClient.fetchUpcomingInstallmentItems()
+            if (items.isEmpty()) return@withContext
 
-                val today = LocalDate.now(com.looseleaf.app.utils.FormatUtils.BeijingZone)
-                val tomorrow = today.plusDays(1)
-                val todayStr = today.toString()
-                val tomorrowStr = tomorrow.toString()
+            val today = LocalDate.now(com.looseleaf.app.utils.FormatUtils.BeijingZone)
+            val tomorrow = today.plusDays(1)
+            val todayStr = today.toString()
+            val tomorrowStr = tomorrow.toString()
 
-                // 按到期日筛选待还期次
-                val tomorrowItems = items.filter { it.dueDate == tomorrowStr }
-                val todayItems = items.filter { it.dueDate == todayStr }
+            // 按到期日筛选待还期次
+            val tomorrowItems = items.filter { it.dueDate == tomorrowStr }
+            val todayItems = items.filter { it.dueDate == todayStr }
 
-                createNotificationChannel(context)
+            createNotificationChannel(context)
 
-                notifyGrouped(context, tomorrowItems, isTomorrow = true, today)
-                notifyGrouped(context, todayItems, isTomorrow = false, today)
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to check installment reminders", e)
-            }
+            notifyGrouped(context, tomorrowItems, isTomorrow = true, today)
+            notifyGrouped(context, todayItems, isTomorrow = false, today)
         }
 
         private fun notifyGrouped(
@@ -190,6 +192,7 @@ class InstallmentReminderWorker(
             val intent = Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
                 putExtra("shortcut_route", "ledger")
+                putExtra("open_installments", true)
             }
             val pendingIntent = PendingIntent.getActivity(
                 context,

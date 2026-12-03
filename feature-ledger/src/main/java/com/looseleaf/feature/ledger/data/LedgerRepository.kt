@@ -15,9 +15,11 @@ import com.looseleaf.feature.ledger.service.AutoLedgerCategoryMemory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -119,9 +121,18 @@ internal object LedgerRepository {
     private var customCredentialStore: CredentialStore? = null
 
     private const val METADATA_TTL_MS = 30_000L
+    internal const val DELETE_GRACE_PERIOD_MS = 8_000L
 
     @Volatile
     private var lastMetadataRefreshTime: Long = 0L
+
+    private val flushScheduleLock = Any()
+
+    @Volatile
+    private var immediateFlushJob: Job? = null
+
+    @Volatile
+    private var delayedFlushJob: Job? = null
 
     private val _snapshot = MutableStateFlow(LedgerSnapshot())
     val snapshot: StateFlow<LedgerSnapshot> = _snapshot.asStateFlow()
@@ -404,15 +415,27 @@ internal object LedgerRepository {
 
     var onScheduleSyncListener: (() -> Unit)? = null
 
-    fun scheduleOutboxFlush() {
+    fun scheduleOutboxFlush(delayMs: Long = 0L) {
         appContext ?: return
-        repoScope.launch {
-            runCatching {
-                pullLedgerData()
+        synchronized(flushScheduleLock) {
+            if (delayMs > 0L) {
+                delayedFlushJob?.cancel()
+                delayedFlushJob = repoScope.launch {
+                    delay(delayMs + 150L)
+                    runCatching { pullLedgerData() }
+                    runCatching { onScheduleSyncListener?.invoke() }
+                }
+            } else {
+                if (immediateFlushJob?.isActive == true) {
+                    return
+                }
+                immediateFlushJob = repoScope.launch {
+                    runCatching { pullLedgerData() }
+                }
+                runCatching {
+                    onScheduleSyncListener?.invoke()
+                }
             }
-        }
-        runCatching {
-            onScheduleSyncListener?.invoke()
         }
     }
 
@@ -690,11 +713,14 @@ internal object LedgerRepository {
         }
     }
 
-    suspend fun deleteTransaction(idOrLocalId: Long): LedgerDeleteUndoTicket? = withContext(Dispatchers.IO) {
-        val db = requireDatabase()
+    suspend fun deleteTransaction(
+        idOrLocalId: Long,
+        db: LedgerDatabase = requireDatabase()
+    ): LedgerDeleteUndoTicket? = withContext(Dispatchers.IO) {
         val nowIso = Instant.now().toString()
 
-        db.withTransaction {
+        var flushDelayMs = 0L
+        val ticket = db.withTransaction {
             val entity = if (idOrLocalId < 0) {
                 db.transactionDao().getTransactionByLocalId(-idOrLocalId)
             } else {
@@ -714,6 +740,7 @@ internal object LedgerRepository {
 
                 val clientRequestId = UUID.randomUUID().toString()
                 val sequence = db.outboxDao().getNextSequence()
+                val graceUntil = Instant.now().plusMillis(DELETE_GRACE_PERIOD_MS).toString()
                 db.outboxDao().insert(
                     LedgerOutboxEventEntity(
                         eventId = UUID.randomUUID().toString(),
@@ -723,24 +750,30 @@ internal object LedgerRepository {
                         serverTargetId = entity.serverId,
                         clientRequestId = clientRequestId,
                         sequence = sequence,
-                        enqueuedAt = nowIso
+                        enqueuedAt = nowIso,
+                        nextRetryAt = graceUntil
                     )
                 )
                 // 标记待删除，列表不再展示；在宽限期内可直接撤销还原
                 db.transactionDao().markPendingDelete(entity.localId)
+                flushDelayMs = DELETE_GRACE_PERIOD_MS
             } else {
                 db.outboxDao().deleteByLocalTarget(entity.localId)
                 db.transactionDao().deleteByLocalId(entity.localId)
             }
 
             LedgerDeleteUndoTicket(entity = entity, pendingUpdatePayload = pendingUpdatePayload)
-        }.also { ticket ->
-            if (ticket != null) scheduleOutboxFlush()
         }
+        if (ticket != null && flushDelayMs > 0L) {
+            scheduleOutboxFlush(delayMs = flushDelayMs)
+        }
+        ticket
     }
 
-    suspend fun undoDeleteTransaction(ticket: LedgerDeleteUndoTicket): Boolean = withContext(Dispatchers.IO) {
-        val db = requireDatabase()
+    suspend fun undoDeleteTransaction(
+        ticket: LedgerDeleteUndoTicket,
+        db: LedgerDatabase = requireDatabase()
+    ): Boolean = withContext(Dispatchers.IO) {
         val entity = ticket.entity
         val serverId = entity.serverId
         val nowIso = Instant.now().toString()
@@ -785,6 +818,9 @@ internal object LedgerRepository {
                 }
                 val createReq = parsedUpdateReq?.copy(clientRequestId = clientRequestId) ?: CreateTransactionRequest(
                     amount = entity.amount,
+                    currency = entity.currency,
+                    originalAmount = entity.originalAmount,
+                    exchangeRate = entity.exchangeRate,
                     type = entity.type,
                     category = entity.category,
                     title = entity.title,
@@ -843,11 +879,13 @@ internal object LedgerRepository {
                 val api = getApiClient()
                 // P1：旧版分页可能已漏拉账目；每个中枢首次同步前强制全量补拉一次。
                 resetCursorForPaginationFixIfNeeded()
-                // 1. 刷新基础配置与大盘（P1-10：非强制刷新时遵循 30 秒缓存 TTL，避免切 Tab / 频繁打开引发 6-12 请求风暴）
+                // 1. 仅在尚未初始化分类字典时先拉全量元数据，以便修复历史分类死信；否则延后到推送后合并为一次拉取
                 val now = System.currentTimeMillis()
-                if (force || (now - lastMetadataRefreshTime) > METADATA_TTL_MS) {
+                var refreshedMetadata = false
+                if (!initialized) {
                     refreshAll(api, force = true)
                     lastMetadataRefreshTime = now
+                    refreshedMetadata = true
                 }
 
                 val db = appContext?.let { LedgerDatabase.getInstance(it) } ?: return@runCatching true
@@ -863,6 +901,13 @@ internal object LedgerRepository {
                     throw APIException(401, "设备凭据已失效")
                 }
                 if (flushOutcome.hasPushed) {
+                    if (refreshedMetadata) {
+                        refreshInstallments(api)
+                    } else {
+                        refreshAll(api, force = true)
+                    }
+                    lastMetadataRefreshTime = System.currentTimeMillis()
+                } else if (!refreshedMetadata && (force || (now - lastMetadataRefreshTime) > METADATA_TTL_MS)) {
                     refreshAll(api, force = true)
                     lastMetadataRefreshTime = System.currentTimeMillis()
                 }
@@ -988,10 +1033,12 @@ internal object LedgerRepository {
 
                 // 5. 冷启动首次记忆预热（仅从非自动记账历史流水中提取高频手动规则）
                 appContext?.let { ctx ->
-                    AutoLedgerCategoryMemory.warmupFromManualHistoryIfEmpty(
-                        context = ctx,
-                        transactions = db.transactionDao().getAllTransactions()
-                    )
+                    if (!AutoLedgerCategoryMemory.isWarmupDone(ctx)) {
+                        AutoLedgerCategoryMemory.warmupFromManualHistoryIfEmpty(
+                            context = ctx,
+                            transactions = db.transactionDao().getAllTransactions()
+                        )
+                    }
                 }
 
                 !flushOutcome.hasTransientFailure

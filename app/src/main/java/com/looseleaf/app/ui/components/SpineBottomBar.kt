@@ -75,6 +75,7 @@ data class SpineNavigationItem(
 fun SpineBottomBar(
     currentRoute: String,
     onRouteSelected: (String) -> Unit,
+    onRouteReselected: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val colors = LooseLeafTheme.colors
@@ -118,10 +119,10 @@ fun SpineBottomBar(
                 .border(ArchiveLines.hairline, colors.borderSubtle, ArchiveShapes.full)
                 .padding(5.dp)
         ) {
-            // 滑块
+            // 滑块（lambda offset 只在 layout 阶段读取 thumbOffset，避免切换动画期间反复重组整个底栏）
             Box(
                 modifier = Modifier
-                    .offset(x = thumbOffset)
+                    .offset { androidx.compose.ui.unit.IntOffset(thumbOffset.roundToPx(), 0) }
                     .width(itemWidth)
                     .height(48.dp)
                     .clip(ArchiveShapes.full)
@@ -129,10 +130,17 @@ fun SpineBottomBar(
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
                 tabs.forEachIndexed { index, tab ->
+                    val isTabSelected = index == selectedIndex
                     DockItem(
                         item = tab,
-                        isSelected = index == selectedIndex,
-                        onClick = { onRouteSelected(tab.route) },
+                        isSelected = isTabSelected,
+                        onClick = {
+                            if (isTabSelected) {
+                                onRouteReselected?.invoke(tab.route)
+                            } else {
+                                onRouteSelected(tab.route)
+                            }
+                        },
                         modifier = Modifier
                             .width(itemWidth)
                             .height(48.dp)

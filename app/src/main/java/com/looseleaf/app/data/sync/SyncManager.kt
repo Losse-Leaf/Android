@@ -154,6 +154,35 @@ class SyncManager private constructor(private val context: Context) {
         internal fun paginationExceeded(reachedEnd: Boolean, pages: Int, maxPages: Int): Boolean =
             !reachedEnd && pages >= maxPages
 
+        /**
+         * 放弃所有失败事件：清理关联媒体暂存文件，并重置/移除滞留的 PENDING_CREATE 缓存行。
+         * 提取到 Companion 以便针对内存 Room 库执行确定性单元测试。
+         */
+        internal suspend fun discardFailedEventsInDb(database: AppDatabase, json: Json): Boolean {
+            val failed = database.outboxDao().getFailedEvents()
+            if (failed.isEmpty()) return false
+            val orphanPaths = mutableListOf<String>()
+            database.withTransaction {
+                for (evt in failed) {
+                    if (evt.entityType == "media_entry") {
+                        runCatching {
+                            json.decodeFromString<OfflineMediaEntryPayload>(evt.payload).files
+                        }.getOrDefault(emptyList()).forEach { item ->
+                            if (item.filePath.isNotBlank()) orphanPaths += item.filePath
+                        }
+                    }
+                    if (evt.action == "CREATE" && (evt.entityType == "entry" || evt.entityType == "media_entry")) {
+                        database.entryDao().deleteByLocalId(evt.localTargetId)
+                    } else if (evt.action == "UPDATE" && evt.entityType == "entry") {
+                        database.entryDao().updateSyncStatus(evt.localTargetId, STATUS_SYNCED)
+                    }
+                    database.outboxDao().deleteById(evt.eventId)
+                }
+            }
+            orphanPaths.forEach { path -> runCatching { File(path).delete() } }
+            return true
+        }
+
         @Volatile
         private var instance: SyncManager? = null
 
@@ -542,9 +571,11 @@ class SyncManager private constructor(private val context: Context) {
         offset: Int,
         limit: Int
     ): List<LifeEntry> = withContext(Dispatchers.IO) {
+        val (startIso, endIso, _) = com.looseleaf.app.data.local.EntryDateRange.bounds(year, null)
         database.entryDao().getEntriesPage(
             filter = filter,
-            year = year?.toString(),
+            startIso = startIso,
+            endIso = endIso,
             limit = limit,
             offset = offset
         ).map { it.toDomainModel(json) { raw -> decodeAttachments(raw) } }
@@ -562,21 +593,80 @@ class SyncManager private constructor(private val context: Context) {
         limit: Int
     ): StreamWindowPage = withContext(Dispatchers.IO) {
         val dao = database.entryDao()
+        val (startIso, endIso, _) = com.looseleaf.app.data.local.EntryDateRange.bounds(year, null)
         val entries = dao.getEntriesPage(
             filter = filter,
-            year = year?.toString(),
+            startIso = startIso,
+            endIso = endIso,
             limit = limit,
             offset = offset
         ).map { it.toDomainModel(json) { raw -> decodeAttachments(raw) } }
         StreamWindowPage(
             entries = entries,
-            totalCount = dao.countEntries(filter = filter, year = year?.toString())
+            totalCount = dao.countEntries(filter = filter, startIso = startIso, endIso = endIso)
         )
     }
 
     /** MOB-P1-32：分页列表的总数 */
     suspend fun countStreamEntries(filter: String, year: Int?): Int = withContext(Dispatchers.IO) {
-        database.entryDao().countEntries(filter = filter, year = year?.toString())
+        val (startIso, endIso, _) = com.looseleaf.app.data.local.EntryDateRange.bounds(year, null)
+        database.entryDao().countEntries(filter = filter, startIso = startIso, endIso = endIso)
+    }
+
+    /** 离线/断网兜底：直接检索本地 Room 中的散页与心愿。 */
+    suspend fun searchLocalEntriesAndWishes(
+        query: String,
+        entryLimit: Int = 30,
+        wishLimit: Int = 20
+    ): com.looseleaf.app.model.GlobalSearchResponse = withContext(Dispatchers.IO) {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return@withContext com.looseleaf.app.model.GlobalSearchResponse(query = "")
+        val escaped = trimmed
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        val pattern = "%$escaped%"
+        val entries = database.entryDao()
+            .searchLocalEntries(pattern, entryLimit)
+            .map { it.toDomainModel(json) { raw -> decodeAttachments(raw) } }
+        val wishes = database.wishDao()
+            .searchLocalWishes(pattern, wishLimit)
+            .map { it.toWish(json) }
+        com.looseleaf.app.model.GlobalSearchResponse(query = trimmed, entries = entries, wishes = wishes)
+    }
+
+    /**
+     * 仅加载分页条目，不再附带一次冗余的 COUNT(*) 查询（用于上拉翻页，totalCount 仅在首屏或筛选面板求值）。
+     */
+    suspend fun loadStreamPageFiltered(
+        categories: Set<String>,
+        year: Int?,
+        month: Int?,
+        contents: Set<String>,
+        offset: Int,
+        limit: Int
+    ): List<LifeEntry> = withContext(Dispatchers.IO) {
+        val dao = database.entryDao()
+        val (startIso, endIso, monthOnly) = com.looseleaf.app.data.local.EntryDateRange.bounds(year, month)
+        val hasCategories = categories.isNotEmpty()
+        val includeDaily = categories.contains("daily")
+        val includeWish = categories.contains("wish")
+        val gallery = galleryCategoriesOf(categories)
+        dao.getEntriesPageFiltered(
+            startIso = startIso,
+            endIso = endIso,
+            monthOnly = monthOnly,
+            hasCategories = hasCategories,
+            includeDaily = includeDaily,
+            includeWish = includeWish,
+            includeGallery = gallery.isNotEmpty(),
+            galleryCategories = gallery.ifEmpty { listOf(NO_GALLERY_CATEGORY) },
+            hasImage = contents.contains("has_image"),
+            isPending = contents.contains("pending"),
+            isFailed = contents.contains("failed"),
+            limit = limit,
+            offset = offset
+        ).map { it.toDomainModel(json) { raw -> decodeAttachments(raw) } }
     }
 
     /**
@@ -591,8 +681,7 @@ class SyncManager private constructor(private val context: Context) {
         limit: Int
     ): StreamWindowPage = withContext(Dispatchers.IO) {
         val dao = database.entryDao()
-        val yearStr = year?.toString()
-        val monthStr = month?.let { String.format(java.util.Locale.US, "%02d", it) }
+        val (startIso, endIso, monthOnly) = com.looseleaf.app.data.local.EntryDateRange.bounds(year, month)
         val hasCategories = categories.isNotEmpty()
         val includeDaily = categories.contains("daily")
         val includeWish = categories.contains("wish")
@@ -602,8 +691,9 @@ class SyncManager private constructor(private val context: Context) {
         val isFailed = contents.contains("failed")
 
         val entries = dao.getEntriesPageFiltered(
-            year = yearStr,
-            month = monthStr,
+            startIso = startIso,
+            endIso = endIso,
+            monthOnly = monthOnly,
             hasCategories = hasCategories,
             includeDaily = includeDaily,
             includeWish = includeWish,
@@ -617,8 +707,9 @@ class SyncManager private constructor(private val context: Context) {
         ).map { it.toDomainModel(json) { raw -> decodeAttachments(raw) } }
 
         val totalCount = dao.countEntriesFiltered(
-            year = yearStr,
-            month = monthStr,
+            startIso = startIso,
+            endIso = endIso,
+            monthOnly = monthOnly,
             hasCategories = hasCategories,
             includeDaily = includeDaily,
             includeWish = includeWish,
@@ -642,14 +733,17 @@ class SyncManager private constructor(private val context: Context) {
         month: Int?,
         contents: Set<String>
     ): Int = withContext(Dispatchers.IO) {
+        val (startIso, endIso, monthOnly) = com.looseleaf.app.data.local.EntryDateRange.bounds(year, month)
+        val gallery = galleryCategoriesOf(categories)
         database.entryDao().countEntriesFiltered(
-            year = year?.toString(),
-            month = month?.let { String.format(java.util.Locale.US, "%02d", it) },
+            startIso = startIso,
+            endIso = endIso,
+            monthOnly = monthOnly,
             hasCategories = categories.isNotEmpty(),
             includeDaily = categories.contains("daily"),
             includeWish = categories.contains("wish"),
-            includeGallery = galleryCategoriesOf(categories).isNotEmpty(),
-            galleryCategories = galleryCategoriesOf(categories).ifEmpty { listOf(NO_GALLERY_CATEGORY) },
+            includeGallery = gallery.isNotEmpty(),
+            galleryCategories = gallery.ifEmpty { listOf(NO_GALLERY_CATEGORY) },
             hasImage = contents.contains("has_image"),
             isPending = contents.contains("pending"),
             isFailed = contents.contains("failed")
@@ -664,7 +758,8 @@ class SyncManager private constructor(private val context: Context) {
 
     /** 查询某年份下实际有记录的月份列表 (1~12) */
     suspend fun getAvailableMonthsForYear(year: Int): List<Int> = withContext(Dispatchers.IO) {
-        database.entryDao().getAvailableMonthsForYear(year.toString())
+        val (startIso, endIso) = com.looseleaf.app.data.local.EntryDateRange.yearBounds(year)
+        database.entryDao().getAvailableMonthsForYear(startIso, endIso)
     }
 
     // 观察全量三维心愿 (离线缓存即时上屏)
@@ -932,10 +1027,9 @@ class SyncManager private constructor(private val context: Context) {
                 ?: database.entryDao().getEntryByLocalId(idOrLocalId)
         } ?: return null
 
-        // 未同步的图文条目：连 filesDir/outbox_media 里的相纸一起清理，避免删了记录留下孤儿文件
+        // 未同步的图文条目（含已失败的 media_entry）：连 filesDir/outbox_media 里的相纸一起清理，避免删了记录留下孤儿文件
         val orphanMediaPaths = if (entity.serverId == null) {
-            database.outboxDao().getAllPendingEvents()
-                .filter { it.entityType == "media_entry" && it.localTargetId == entity.localId }
+            database.outboxDao().getEventsByTarget("media_entry", entity.localId)
                 .flatMap { event ->
                     runCatching {
                         json.decodeFromString<OfflineMediaEntryPayload>(event.payload).files
@@ -947,8 +1041,11 @@ class SyncManager private constructor(private val context: Context) {
             emptyList()
         }
 
+        val hasServerId = entity.serverId != null && entity.serverId > 0
         database.withTransaction {
-            if (entity.serverId != null && entity.serverId > 0) {
+            if (hasServerId) {
+                // 先清掉同实体的待发/失败 UPDATE，防止先发 UPDATE 进入死信或覆盖删除语义
+                database.outboxDao().deleteUpdatesForTempTarget("entry", entity.localId)
                 database.outboxDao().insert(
                     OutboxEventEntity(
                         eventId = UUID.randomUUID().toString(),
@@ -967,11 +1064,13 @@ class SyncManager private constructor(private val context: Context) {
         }
         orphanMediaPaths.forEach { path -> runCatching { File(path).delete() } }
         notifyLocalWrite()
-        // MOB-P2-47：给「撤销」留出宽限期（立即上传的话撤销就永远赶不上）
-        scheduleDelayedSync(DELETE_GRACE_PERIOD_MS)
+        if (hasServerId) {
+            // MOB-P2-47：仅服务端存在记录时给「撤销」留出宽限期
+            scheduleDelayedSync(DELETE_GRACE_PERIOD_MS)
+        }
 
         // 已同步的条目：删除事件仍在发件箱里（尚未上传）⇒ 可以撤销
-        val undoable = entity.serverId != null && entity.serverId > 0 && orphanMediaPaths.isEmpty()
+        val undoable = hasServerId && orphanMediaPaths.isEmpty()
         return if (undoable) DeleteUndoTicket(entity = entity) else null
     }
 
@@ -1085,11 +1184,6 @@ class SyncManager private constructor(private val context: Context) {
             database.entryDao().deleteDuplicateServerIds()
         }
 
-        // MOB-P1-41：本地索引**只建一次**（逐页合并时复用，避免每页重建全表索引）
-        val localIndex = database.entryDao().getEntrySyncIndex()
-            .mapNotNull { index -> index.serverId?.let { it to index } }
-            .toMap()
-
         try {
             var page = 1
             var pages = 0
@@ -1117,8 +1211,8 @@ class SyncManager private constructor(private val context: Context) {
                 if (!useIncremental) {
                     resp.entries.forEach { remoteIds += it.id }
                 }
-                // MOB-P1-41：逐页合并（无论增量还是全量），远端对象随即被释放
-                SyncMerger.upsertEntries(database, resp.entries, localIndex, json)
+                // MOB-P1-41：逐页合并并在事务内读取最新本地索引，防止并发编辑被覆盖
+                SyncMerger.upsertEntriesWithFreshIndex(database, resp.entries, json)
                 // 只用「不满页」做终止条件：resp.total 是 COUNT 快照，
                 // 并发写入会偏小，导致 size >= total 提前 break 漏拉后续页
                 if (resp.entries.size < 100) {
@@ -1139,7 +1233,10 @@ class SyncManager private constructor(private val context: Context) {
         }
 
         if (!useIncremental) {
-            SyncMerger.finalizeFullEntries(database, remoteIds, localIndex)
+            val latestIndex = database.entryDao().getEntrySyncIndex()
+                .mapNotNull { index -> index.serverId?.let { it to index } }
+                .toMap()
+            SyncMerger.finalizeFullEntries(database, remoteIds, latestIndex)
         }
         // 分页重叠/排序抖动同样可能给档案留下重复 server_id（Lazy 列表会 key 冲突）。
         database.entryDao().deleteSyncedShadowsOfPending()
@@ -1238,8 +1335,6 @@ class SyncManager private constructor(private val context: Context) {
     fun scheduleSync() {
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
-            // MOB-P1-53：低电量时不启动媒体上传，避免在用户不知情时耗尽电量
-            .setRequiresBatteryNotLow(true)
             .build()
 
         val syncRequest = OneTimeWorkRequestBuilder<OutboxSyncWorker>()
@@ -1257,6 +1352,8 @@ class SyncManager private constructor(private val context: Context) {
     /** 解绑设备时取消排队的同步任务，避免拿着已失效的 token 反复重试 */
     fun cancelScheduledSync() {
         workManager.cancelUniqueWork(OutboxSyncWorker.WORK_NAME)
+        workManager.cancelUniqueWork(OutboxSyncWorker.GRACE_WORK_NAME)
+        workManager.cancelUniqueWork(OutboxSyncWorker.CONTINUATION_WORK_NAME)
     }
 
     /** 用户手动重试所有失败事件：清空失败态，重新排队。 */
@@ -1267,10 +1364,12 @@ class SyncManager private constructor(private val context: Context) {
         }
     }
 
-    /** 放弃所有失败事件：仅停止重试，本地记录与 PENDING 标记保留，便于排查。 */
+    /** 放弃所有失败事件：清理关联媒体暂存文件，并重置/移除滞留的 PENDING_CREATE 缓存行。 */
     fun discardFailedEvents() {
         scope.launch {
-            database.outboxDao().getFailedEvents().forEach { database.outboxDao().deleteById(it.eventId) }
+            if (discardFailedEventsInDb(database, json)) {
+                notifyLocalWrite()
+            }
         }
     }
 

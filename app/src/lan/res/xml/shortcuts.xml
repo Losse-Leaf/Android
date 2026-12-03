@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="shortcut_ledger"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_ledger_short"
+        android:shortcutLongLabel="@string/shortcut_ledger_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.looseleaf.app.lan"
+            android:targetClass="com.looseleaf.app.MainActivity">
+            <extra android:name="shortcut_route" android:value="ledger" />
+        </intent>
+    </shortcut>
+    <shortcut
+        android:shortcutId="shortcut_note"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_note_short"
+        android:shortcutLongLabel="@string/shortcut_note_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.looseleaf.app.lan"
+            android:targetClass="com.looseleaf.app.MainActivity">
+            <extra android:name="shortcut_route" android:value="stream" />
+            <extra android:name="shortcut_action" android:value="quick_note" />
+        </intent>
+    </shortcut>
+    <shortcut
+        android:shortcutId="shortcut_camera"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_camera_short"
+        android:shortcutLongLabel="@string/shortcut_camera_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.looseleaf.app.lan"
+            android:targetClass="com.looseleaf.app.MainActivity">
+            <extra android:name="shortcut_route" android:value="stream" />
+            <extra android:name="shortcut_action" android:value="quick_camera" />
+        </intent>
+    </shortcut>
+</shortcuts>

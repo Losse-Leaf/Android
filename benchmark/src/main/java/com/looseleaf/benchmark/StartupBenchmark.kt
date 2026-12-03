@@ -58,6 +58,6 @@ class StartupBenchmark {
     }
 
     companion object {
-        const val TARGET_PACKAGE = "com.looseleaf.app"
+        val TARGET_PACKAGE: String = BuildConfig.TESTED_PACKAGE
     }
 }

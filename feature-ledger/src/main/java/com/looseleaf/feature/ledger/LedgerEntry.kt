@@ -19,6 +19,11 @@ fun LedgerEntry(
     /** 外部请求切换到的子分段（0 = 流水，1 = 心愿单），消费后由调用方清空 */
     requestedTab: Int? = null,
     onRequestedTabConsumed: (() -> Unit)? = null,
+    /** 通知直达即将还款抽屉的一次性令牌 */
+    openUpcomingInstallmentsToken: Int = 0,
+    onUpcomingInstallmentsConsumed: (() -> Unit)? = null,
+    /** 再次点按底栏触发平滑回顶 */
+    scrollToTopTrigger: Int = 0,
     /** 心愿单子 Tab 内容槽（由宿主注入，连接 SyncManager.wishesFlow） */
     wishlistTabContent: (@Composable (Modifier) -> Unit)? = null,
     /** 心愿单条目数量（用于 Tab 徽标展示） */
@@ -35,6 +40,9 @@ fun LedgerEntry(
             modifier = modifier,
             requestedTab = requestedTab,
             onRequestedTabConsumed = onRequestedTabConsumed,
+            openUpcomingInstallmentsToken = openUpcomingInstallmentsToken,
+            onUpcomingInstallmentsConsumed = onUpcomingInstallmentsConsumed,
+            scrollToTopTrigger = scrollToTopTrigger,
             wishlistTabContent = wishlistTabContent,
             wishlistCount = wishlistCount,
             onRefreshWishlist = onRefreshWishlist,

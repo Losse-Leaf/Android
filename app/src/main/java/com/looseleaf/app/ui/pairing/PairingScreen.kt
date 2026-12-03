@@ -81,7 +81,16 @@ internal fun launchVesperAuthBrowser(context: Context, rawHubUrl: String): Strin
         deviceModel = Build.MODEL ?: "Android"
     )
     return try {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(loginUrl))
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(loginUrl)).apply {
+            // 优先使用 Chrome Custom Tabs 在应用内半屏/定制色卡拉起，无 Chrome 时系统平滑回退到默认浏览器
+            putExtras(
+                android.os.Bundle().apply {
+                    putBinder("android.support.customtabs.extra.SESSION", null)
+                    putInt("android.support.customtabs.extra.TITLE_VISIBILITY", 1)
+                    putInt("androidx.browser.customtabs.extra.SHARE_STATE", 2)
+                }
+            )
+        }
         context.startActivity(intent)
         validatedHub
     } catch (_: Exception) {

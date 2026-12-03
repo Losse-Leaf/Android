@@ -60,6 +60,43 @@ internal object SyncMerger {
         }
     }
 
+    /**
+     * 在同一 Room 事务内即时查询最新本地索引后再执行 upsert，避免多页拉取期间的并发本地编辑被旧索引覆盖。
+     */
+    suspend fun upsertEntriesWithFreshIndex(
+        database: AppDatabase,
+        remote: List<LifeEntry>,
+        json: Json
+    ) {
+        if (remote.isEmpty()) return
+        val activeRemote = remote.filter { it.deletedAt.isNullOrBlank() }.distinctBy { it.id }
+        val softDeleted = remote.filter { !it.deletedAt.isNullOrBlank() }.distinctBy { it.id }
+
+        database.withTransaction {
+            val freshIndex = database.entryDao().getEntrySyncIndex()
+                .mapNotNull { index -> index.serverId?.let { it to index } }
+                .toMap()
+
+            for (del in softDeleted) {
+                val existing = freshIndex[del.id]
+                if (existing != null && existing.syncStatus != "SYNCED") continue
+                database.entryDao().deleteByServerId(del.id)
+            }
+
+            val toUpsert = mutableListOf<CachedEntryEntity>()
+            for (item in activeRemote) {
+                val existing = freshIndex[item.id]
+                if (existing != null && existing.syncStatus != "SYNCED") {
+                    continue
+                }
+                toUpsert += item.toCacheEntity(existing?.localId ?: 0, json)
+            }
+            if (toUpsert.isNotEmpty()) {
+                database.entryDao().insertAll(toUpsert)
+            }
+        }
+    }
+
     /** 全量收口：删除「服务端已不存在」的已同步行（保留待同步行）。 */
     suspend fun finalizeFullEntries(
         database: AppDatabase,

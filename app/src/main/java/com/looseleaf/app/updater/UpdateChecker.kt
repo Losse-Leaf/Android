@@ -10,8 +10,11 @@ import android.provider.Settings
 import android.util.Log
 import androidx.core.content.FileProvider
 import com.looseleaf.app.BuildConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
@@ -160,14 +163,6 @@ object UpdateChecker {
                 .header("User-Agent", "LooseLeaf-Android/$currentVersionName")
                 .build()
 
-            val response = httpClient.newCall(request).execute()
-            if (!response.isSuccessful) {
-                throw IOException("下载请求失败: HTTP ${response.code}")
-            }
-
-            val body = response.body ?: throw IOException("下载响应体为空")
-            val totalBytes = body.contentLength()
-
             val downloadDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
                 ?: File(context.cacheDir, "downloads").apply { mkdirs() }
             val apkFile = File(downloadDir, "LooseLeaf-v$versionName.apk")
@@ -175,49 +170,62 @@ object UpdateChecker {
                 apkFile.delete()
             }
 
-            val inputStream = body.byteStream()
-            val outputStream = FileOutputStream(apkFile)
-            val digest = MessageDigest.getInstance("SHA-256")
+            try {
+                httpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        throw IOException("下载请求失败: HTTP ${response.code}")
+                    }
 
-            val buffer = ByteArray(8192)
-            var downloadedBytes = 0L
-            // 进度节流：每个 8KB 块都回调会以每秒数百次的频率驱动 state 重组，
-            // 下载期间 UI 线程被刷爆。进度变化 ≥2% 或距上次回调 ≥200ms 才发一次。
-            var lastNotifiedProgress = -1f
-            var lastNotifiedAt = 0L
+                    val body = response.body ?: throw IOException("下载响应体为空")
+                    val totalBytes = body.contentLength()
+                    val inputStream = body.byteStream()
+                    val outputStream = FileOutputStream(apkFile)
+                    val digest = MessageDigest.getInstance("SHA-256")
 
-            inputStream.use { input ->
-                outputStream.use { output ->
-                    var bytesRead: Int
-                    while (input.read(buffer).also { bytesRead = it } != -1) {
-                        output.write(buffer, 0, bytesRead)
-                        digest.update(buffer, 0, bytesRead)
-                        downloadedBytes += bytesRead
-                        val progress = if (totalBytes > 0) {
-                            downloadedBytes.toFloat() / totalBytes.toFloat()
-                        } else 0f
-                        val now = System.currentTimeMillis()
-                        if (progress - lastNotifiedProgress >= 0.02f || now - lastNotifiedAt >= 200) {
-                            lastNotifiedProgress = progress
-                            lastNotifiedAt = now
-                            onProgress(progress, downloadedBytes, totalBytes)
+                    val buffer = ByteArray(8192)
+                    var downloadedBytes = 0L
+                    // 进度节流：每个 8KB 块都回调会以每秒数百次的频率驱动 state 重组，
+                    // 下载期间 UI 线程被刷爆。进度变化 ≥2% 或距上次回调 ≥200ms 才发一次。
+                    var lastNotifiedProgress = -1f
+                    var lastNotifiedAt = 0L
+
+                    inputStream.use { input ->
+                        outputStream.use { output ->
+                            var bytesRead: Int
+                            while (input.read(buffer).also { bytesRead = it } != -1) {
+                                coroutineContext.ensureActive()
+                                output.write(buffer, 0, bytesRead)
+                                digest.update(buffer, 0, bytesRead)
+                                downloadedBytes += bytesRead
+                                val progress = if (totalBytes > 0) {
+                                    downloadedBytes.toFloat() / totalBytes.toFloat()
+                                } else 0f
+                                val now = System.currentTimeMillis()
+                                if (progress - lastNotifiedProgress >= 0.02f || now - lastNotifiedAt >= 200) {
+                                    lastNotifiedProgress = progress
+                                    lastNotifiedAt = now
+                                    onProgress(progress, downloadedBytes, totalBytes)
+                                }
+                            }
+                            // 收尾必须发一次 100%，否则节流可能让最终进度停在 98%
+                            onProgress(1f, downloadedBytes, totalBytes)
+                            output.flush()
                         }
                     }
-                    // 收尾必须发一次 100%，否则节流可能让最终进度停在 98%
-                    onProgress(1f, downloadedBytes, totalBytes)
-                    output.flush()
-                }
-            }
 
-            if (!expectedSha256.isNullOrBlank()) {
-                val actual = digest.digest().joinToString("") { "%02x".format(it) }
-                if (!actual.equals(expectedSha256, ignoreCase = true)) {
-                    apkFile.delete()
-                    throw IOException("安装包校验失败（SHA-256 不匹配），已删除下载文件")
+                    if (!expectedSha256.isNullOrBlank()) {
+                        val actual = digest.digest().joinToString("") { "%02x".format(it) }
+                        if (!actual.equals(expectedSha256, ignoreCase = true)) {
+                            throw IOException("安装包校验失败（SHA-256 不匹配），已删除下载文件")
+                        }
+                    }
                 }
+                apkFile
+            } catch (e: Throwable) {
+                runCatching { apkFile.delete() }
+                if (e is CancellationException) throw e
+                throw e
             }
-
-            apkFile
         }
     }
 
@@ -368,7 +376,6 @@ object UpdateChecker {
             return true
         } catch (e: Exception) {
             Log.e(TAG, "Failed launching package installer: ${e.message}", e)
-            openDownloadPage(context, apkFile.absolutePath)
             return false
         }
     }

@@ -7,6 +7,7 @@ import com.looseleaf.app.data.security.CredentialStore
 import com.looseleaf.feature.ledger.data.LedgerDatabase
 import com.looseleaf.feature.ledger.data.LedgerOutboxEventEntity
 import com.looseleaf.feature.ledger.data.LedgerRepository
+import com.looseleaf.feature.ledger.data.toDomainModel
 import com.looseleaf.feature.ledger.service.AutoLedgerDiagnostics
 import com.looseleaf.feature.ledger.service.AutoLedgerListenerStatus
 import kotlinx.coroutines.Dispatchers
@@ -144,5 +145,26 @@ object LedgerModule {
             LedgerRepository.clearCursor()
             LedgerRepository.clear()
         }
+    }
+
+    /** 离线/断网兜底：本地全文检索账目（Room LIKE 查询）。 */
+    suspend fun searchLocalTransactions(
+        context: Context,
+        query: String,
+        limit: Int = 20
+    ): List<com.looseleaf.app.model.Transaction> = withContext(Dispatchers.IO) {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return@withContext emptyList()
+        val escaped = trimmed
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        val pattern = "%$escaped%"
+        runCatching {
+            LedgerDatabase.getInstance(context)
+                .transactionDao()
+                .searchLocalTransactions(pattern, limit)
+                .map { it.toDomainModel() }
+        }.getOrElse { emptyList() }
     }
 }
