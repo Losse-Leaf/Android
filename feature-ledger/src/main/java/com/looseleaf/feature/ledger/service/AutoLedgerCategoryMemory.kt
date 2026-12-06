@@ -180,7 +180,7 @@ internal object AutoLedgerCategoryMemory {
 
             for (tx in transactions) {
                 if (tx.deletedAt != null) continue
-                if (tx.note?.trim()?.startsWith("自动记账 (") == true) continue
+                if (AutoLedgerContentExtractor.isAutoLedgerNote(tx.note)) continue
                 val normType = if (tx.type == "income") "income" else "expense"
                 val cat = tx.category.trim()
                 if (cat.isEmpty() || cat == "其他" || cat == "其他收入" || cat == "好物购置" || cat == "利息手续费") {

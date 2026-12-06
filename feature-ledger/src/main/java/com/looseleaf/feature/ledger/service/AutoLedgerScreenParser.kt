@@ -158,11 +158,24 @@ internal object AutoLedgerScreenParser {
 
             val amountHit = extractPrimaryAmount(texts) ?: return null
             val sender = extractWeChatCounterparty(texts, amountIndex = amountHit.first, isIncome = true)
+            val remark = extractScreenRemark(texts, merchant = sender)
+            val fundingAccount = extractScreenFundingAccount(texts, fallback = "零钱")
+            val details = AutoLedgerExtractedDetails(
+                merchant = sender,
+                itemSummary = remark,
+                fundingAccount = fundingAccount,
+                txAction = "好友转账收款",
+                isTransfer = true
+            )
             val categorization = TransactionCategorizer.categorize(
                 CategorizationInput(
                     type = "income",
                     merchant = sender,
-                    rawText = listOfNotNull(sender, "微信转账收款").joinToString(" "),
+                    rawText = listOfNotNull(
+                        sender,
+                        remark?.substringAfter('：', remark),
+                        "微信转账收款"
+                    ).joinToString(" "),
                     amountCents = amountHit.second,
                     isTransfer = true,
                     paymentMethod = "微信支付",
@@ -172,8 +185,18 @@ internal object AutoLedgerScreenParser {
                 )
             )
             val category = categorization.category
-            val title = if (sender != null) "收到转账 · $sender" else "微信转账收款"
-            val note = "自动记账 (微信支付 - $category): 微信转账已收钱（收款时间 ${receiptTime.first}）"
+            val title = AutoLedgerContentExtractor.buildTitle(
+                details = details,
+                type = "income",
+                paymentMethod = "微信支付",
+                channelGroup = NotificationChannelGroup.WECHAT_SCREEN
+            )
+            val note = AutoLedgerContentExtractor.buildNote(
+                details = details,
+                paymentMethod = "微信支付",
+                channelGroup = NotificationChannelGroup.WECHAT_SCREEN,
+                title = title
+            )
             val req = CreateTransactionRequest(
                 amount = amountHit.second,
                 type = "income",
@@ -185,7 +208,8 @@ internal object AutoLedgerScreenParser {
             )
             val qualityScore = NotificationChannelGroup.WECHAT_SCREEN.basePriority * 10 +
                 (if (sender != null) 4 else 0) +
-                (if (category != "其他" && category != "其他收入") 2 else 0)
+                (if (category != "其他" && category != "其他收入") 2 else 0) +
+                (if (remark != null || fundingAccount != null) 1 else 0)
             val bill = ParsedAutoLedgerBill(
                 request = req,
                 channelGroup = NotificationChannelGroup.WECHAT_SCREEN,
@@ -230,7 +254,24 @@ internal object AutoLedgerScreenParser {
         val isTransfer = hasPendingRecipientAnchor || texts.any {
             it.contains("转账") || it.contains("收款")
         }
-        val hintText = listOfNotNull(payee, if (isTransfer) "微信转账" else "微信支付").joinToString(" ")
+        val remark = extractScreenRemark(texts, merchant = payee)
+        val fundingAccount = extractScreenFundingAccount(
+            texts = texts,
+            fallback = if (isTransfer) "零钱" else null
+        )
+        val discountText = extractScreenDiscount(texts)
+        val details = AutoLedgerExtractedDetails(
+            merchant = payee,
+            itemSummary = remark,
+            fundingAccount = fundingAccount,
+            discountText = discountText,
+            isTransfer = isTransfer
+        )
+        val hintText = listOfNotNull(
+            payee,
+            remark?.substringAfter('：', remark),
+            if (isTransfer) "微信转账" else "微信支付"
+        ).joinToString(" ")
         val categorization = TransactionCategorizer.categorize(
             CategorizationInput(
                 type = "expense",
@@ -245,29 +286,31 @@ internal object AutoLedgerScreenParser {
             )
         )
         val category = categorization.category
-        val title = when {
-            isTransfer && payee != null -> "转账 · $payee"
-            payee != null -> payee
-            isTransfer -> "微信转账"
-            else -> "微信支付自动记账"
-        }
-        val summary = if (payee != null) {
-            if (isTransfer) "微信转账给 $payee" else "微信支付给 $payee"
-        } else {
-            if (isTransfer) "微信转账成功" else "微信支付成功"
-        }
+        val title = AutoLedgerContentExtractor.buildTitle(
+            details = details,
+            type = "expense",
+            paymentMethod = "微信支付",
+            channelGroup = NotificationChannelGroup.WECHAT_SCREEN
+        )
+        val note = AutoLedgerContentExtractor.buildNote(
+            details = details,
+            paymentMethod = "微信支付",
+            channelGroup = NotificationChannelGroup.WECHAT_SCREEN,
+            title = title
+        )
         val req = CreateTransactionRequest(
             amount = amountHit.second,
             type = "expense",
             category = category,
             title = title,
-            note = "自动记账 (微信支付 - $category): $summary",
+            note = note,
             paymentMethod = "微信支付",
             occurredAt = FormatUtils.toBeijingIsoString(LocalDateTime.now(beijingZone))
         )
         val qualityScore = NotificationChannelGroup.WECHAT_SCREEN.basePriority * 10 +
             (if (payee != null) 4 else 0) +
-            (if (category != "其他" && category != "其他收入") 2 else 0)
+            (if (category != "其他" && category != "其他收入") 2 else 0) +
+            (if (remark != null || fundingAccount != null || discountText != null) 1 else 0)
         val keySuffix = pageTimestamp?.first ?: (nowMs / 15_000L).toString()
         val bill = ParsedAutoLedgerBill(
             request = req,
@@ -306,11 +349,25 @@ internal object AutoLedgerScreenParser {
         val amountHit = extractPrimaryAmount(texts) ?: return null
         val payee = extractWeChatCounterparty(texts, amountIndex = amountHit.first, isIncome = false)
         val isTransfer = texts.any { it.contains("转账") }
+        val remark = extractScreenRemark(texts, merchant = payee)
+        val fundingAccount = extractScreenFundingAccount(texts, fallback = null)
+        val discountText = extractScreenDiscount(texts)
+        val details = AutoLedgerExtractedDetails(
+            merchant = payee,
+            itemSummary = remark,
+            fundingAccount = fundingAccount,
+            discountText = discountText,
+            isTransfer = isTransfer
+        )
         val categorization = TransactionCategorizer.categorize(
             CategorizationInput(
                 type = "expense",
                 merchant = payee,
-                rawText = listOfNotNull(payee, if (isTransfer) "支付宝转账" else "支付宝付款").joinToString(" "),
+                rawText = listOfNotNull(
+                    payee,
+                    remark?.substringAfter('：', remark),
+                    if (isTransfer) "支付宝转账" else "支付宝付款"
+                ).joinToString(" "),
                 amountCents = amountHit.second,
                 isTransfer = isTransfer,
                 paymentMethod = "支付宝",
@@ -320,24 +377,31 @@ internal object AutoLedgerScreenParser {
             )
         )
         val category = categorization.category
-        val title = when {
-            isTransfer && payee != null -> "转账 · $payee"
-            payee != null -> payee
-            isTransfer -> "支付宝转账"
-            else -> "支付宝自动记账"
-        }
+        val title = AutoLedgerContentExtractor.buildTitle(
+            details = details,
+            type = "expense",
+            paymentMethod = "支付宝",
+            channelGroup = NotificationChannelGroup.ALIPAY_SCREEN
+        )
+        val note = AutoLedgerContentExtractor.buildNote(
+            details = details,
+            paymentMethod = "支付宝",
+            channelGroup = NotificationChannelGroup.ALIPAY_SCREEN,
+            title = title
+        )
         val req = CreateTransactionRequest(
             amount = amountHit.second,
             type = "expense",
             category = category,
             title = title,
-            note = "自动记账 (支付宝 - $category): ${payee ?: if (isTransfer) "支付宝转账成功" else "支付宝支付成功"}",
+            note = note,
             paymentMethod = "支付宝",
             occurredAt = FormatUtils.toBeijingIsoString(LocalDateTime.now(beijingZone))
         )
         val qualityScore = NotificationChannelGroup.ALIPAY_SCREEN.basePriority * 10 +
             (if (payee != null) 4 else 0) +
-            (if (category != "其他" && category != "其他收入") 2 else 0)
+            (if (category != "其他" && category != "其他收入") 2 else 0) +
+            (if (remark != null || fundingAccount != null || discountText != null) 1 else 0)
         val keySuffix = (nowMs / 15_000L).toString()
         val bill = ParsedAutoLedgerBill(
             request = req,
@@ -474,6 +538,68 @@ internal object AutoLedgerScreenParser {
             val epochMs = ldt.atZone(beijingZone).toInstant().toEpochMilli()
             ldt.format(CANONICAL_DT_FORMAT) to epochMs
         }.getOrNull()
+    }
+
+    private fun extractScreenFundingAccount(texts: List<String>, fallback: String?): String? {
+        val labelKeys = setOf("支付方式", "付款方式", "扣款方式")
+        for (i in texts.indices) {
+            val cur = texts[i]
+            val value = when {
+                cur in labelKeys -> texts.getOrNull(i + 1)
+                labelKeys.any { cur.startsWith("$it：") || cur.startsWith("$it:") } -> cur.substringAfter('：').substringAfter(':')
+                else -> null
+            }?.trim()
+            if (!value.isNullOrBlank() && value !in UI_CHROME_LABELS && value.length in 2..32) {
+                return AutoLedgerContentExtractor.maskSensitiveText(value)
+            }
+        }
+        return when {
+            texts.any { it == "零钱通" } -> "零钱通"
+            texts.any { it == "花呗" } -> "花呗"
+            texts.any { it == "余额宝" } -> "余额宝"
+            texts.any { it == "零钱" } -> "零钱"
+            else -> fallback
+        }
+    }
+
+    private fun extractScreenRemark(texts: List<String>, merchant: String?): String? {
+        val labelKeys = setOf("转账说明", "备注", "商品说明", "商品", "附言")
+        val ignored = setOf("添加转账说明", "支付方式", "收款方", "收款人", "商户", "完成")
+        for (i in texts.indices) {
+            val cur = texts[i]
+            val value = when {
+                cur in labelKeys -> texts.getOrNull(i + 1)
+                labelKeys.any { cur.startsWith("$it：") || cur.startsWith("$it:") } -> cur.substringAfter('：').substringAfter(':')
+                else -> null
+            }?.trim()
+            if (!value.isNullOrBlank() && value !in ignored && value != merchant && value.length in 2..36) {
+                val prefix = if (cur.contains("商品")) "商品：" else "备注："
+                return "$prefix${AutoLedgerContentExtractor.maskSensitiveText(value)}"
+            }
+        }
+        return null
+    }
+
+    private fun extractScreenDiscount(texts: List<String>): String? {
+        for (i in texts.indices) {
+            val cur = texts[i]
+            val isDiscountLabel = cur in setOf("立减", "已立减", "优惠", "已优惠", "红包", "抵扣", "满减")
+            val amountRaw = when {
+                isDiscountLabel -> texts.getOrNull(i + 1)
+                DISCOUNT_PREFIX_HINTS.any { cur.startsWith(it) } && (cur.contains("¥") || cur.contains("￥") || cur.contains("元")) -> cur
+                else -> null
+            } ?: continue
+            val m = Regex("""[¥￥]?\s*([0-9]+(?:\.[0-9]{1,2})?)\s*元?""").find(amountRaw) ?: continue
+            val cents = AutoLedgerParser.parseYuanStringToCents(m.groupValues[1]) ?: continue
+            val kind = when {
+                cur.contains("红包") -> "红包抵扣"
+                cur.contains("立减") -> "立减"
+                cur.contains("满减") -> "满减"
+                else -> "优惠"
+            }
+            return "$kind ${FormatUtils.centsToYuanString(cents, includeSymbol = true)}"
+        }
+        return null
     }
 
     private fun containsAnyHint(texts: List<String>, hints: List<String>): Boolean =

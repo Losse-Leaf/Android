@@ -115,7 +115,7 @@ internal object AutoLedgerParser {
     private val LEADING_UNREAD_BADGE_REGEX = Regex("""^\[\d+条\]\s*""")
 
     // 遮罩卡号尾号，防止「尾号4321」「储蓄卡(7619)」被任何金额正则误吃
-    private val CARD_TAIL_REGEX = Regex("""尾号\*{0,4}\d{4}""")
+    private val CARD_TAIL_REGEX = Regex("""尾号\s*\*{0,4}\d{4}""")
     private val CARD_PAREN_TAIL_REGEX = Regex("""(?<=储蓄卡|信用卡|借记卡|银行卡|账户)\s*[(（]\d{4}[)）]""")
     private val CARD_BRACKET_TAIL_REGEX = Regex("""【([^】]*?)[(（]\d{4}[)）]】""")
 
@@ -326,12 +326,16 @@ internal object AutoLedgerParser {
         """(?:[¥￥]|(?:付款|支付|交易|扣款|收款|转账|变动|实付|汇款|入账)?金额[\s:：¥￥人民币RMB CNY]{0,8})\s*-?\s*($AMOUNT_NUM)(?![\d.])\s*[元块]?(?![万亿折%％])"""
     )
 
+    private const val MERCHANT_LABEL_STOP =
+        """(?=\s+(?:收款方|收款商户|商户名称|商家名称|交易商户|消费商户|对方户名|对方名称|付款方|交易对方|商户|商家|商品说明|商品名称|商品|交易说明|转账说明|备注|附言|交易摘要|摘要|支付方式|付款方式|扣款方式|交易账户|付款账户|扣款账户|交易类型|交易时间|付款时间|转账时间|收款时间|实付金额|付款金额|支付金额|交易金额|转账金额|收款金额|金额|订单号|交易单号|商户单号|当前余额|可用余额|账户余额)\s*[:：]|[\r\n，,。！!？?；;¥￥$€£₩]|$)"""
+
     // 商户/收款对象抽取正则（按精准度排序）
     private val MERCHANT_PATTERNS = listOf(
         Pattern.compile("""(?:你已向|您已向|已向|向)\s*([^，。！？；：\n¥￥$€£₩]{1,24}?)\s*(?:付款|支付|转账|消费)"""),
         Pattern.compile("""(?:付款给|支付给|转账给|转给)\s*([^，。！？；：\n¥￥$€£₩]{1,24}?)(?:[\s，。！？；：¥￥$€£₩]|$)"""),
-        Pattern.compile("""(?:收款方|收款商户|交易商户|消费商户|对方户名|收款人|商户|商家|交易对方|付款方)\s*[:：]\s*([^，。！？；：\n¥￥$€£₩]{1,24})"""),
+        Pattern.compile("""(?:收款方|收款商户|商户名称|商家名称|交易商户|消费商户|对方户名|对方名称|收款人|商户|商家|交易对方|付款方)\s*[:：]\s*([^\r\n:：¥￥$€£₩]{1,28}?)$MERCHANT_LABEL_STOP"""),
         Pattern.compile("""(?:财付通|支付宝|微信支付|美团支付|抖音支付|网联|云闪付)[-—]\s*([^，。！？；：\n()（）¥￥$€£₩\d]{2,20}?)(?:支出|消费|付款|支付|扣款|扣费|转出|转入|人民币|RMB|CNY|USD|HKD|JPY|EUR|GBP|[，。！？；：\n()（）¥￥$€£₩\d]|$)"""),
+        Pattern.compile("""(?:快捷支付|消费|付款|支付)\s*[(（]([^()（）¥￥$€£₩\d]{2,20}?)[)）]"""),
         Pattern.compile("""(?:来自)\s*([^，。！？；：\n¥￥$€£₩]{2,20}?)\s*(?:的)?(?:转账|汇款|收款|退款)"""),
         Pattern.compile("""(?:在)\s*([^，。！？；：\n¥￥$€£₩]{2,18}?)\s*(?:快捷支付|刷卡消费|消费|付款|支付)""")
     )
@@ -714,7 +718,7 @@ internal object AutoLedgerParser {
 
         if (amountCents <= 0L) return null
 
-        val merchant = sanitizeMerchant(counterpartyFromTemplate) ?: extractMerchant(sanitized)
+        val fallbackMerchant = extractMerchant(sanitized)
         val isTransfer = sanitized.contains("转账") || sanitized.contains("已收钱") ||
             sanitized.contains("对方已收款") || sanitized.contains("转存")
         val isExplicitWeChatWallet = sanitized.contains("微信支付") ||
@@ -738,14 +742,39 @@ internal object AutoLedgerParser {
             else -> "其他"
         }
 
+        val effectiveChannelGroup = if (isWeChatBankOfficialAlert && !isExplicitWeChatWallet) {
+            NotificationChannelGroup.BANK_APP
+        } else {
+            channelGroup
+        }
+
+        val extractedDetails = AutoLedgerContentExtractor.extractFromNotification(
+            rawContent = content,
+            sanitized = sanitized,
+            channelGroup = effectiveChannelGroup,
+            bankLabel = bankLabel,
+            merchantFromTemplate = counterpartyFromTemplate,
+            fallbackMerchant = fallbackMerchant,
+            paymentMethod = paymentMethod,
+            isTransfer = isTransfer,
+            currency = currency,
+            originalAmountCents = originalAmount,
+            matchedType = type
+        )
+        val merchant = extractedDetails.merchant
+
         val scopedCategories = if (type == "income") incomeCategories else expenseCategories
         val scopedKeywords = if (type == "income") incomeCategoryKeywords else expenseCategoryKeywords
         val scopedLearned = if (type == "income") learnedIncomeRules else learnedExpenseRules
+        val categorizerText = listOfNotNull(
+            extractedDetails.itemSummary?.substringAfter('：', extractedDetails.itemSummary.orEmpty()),
+            sanitized
+        ).joinToString(" ")
         val categorization = TransactionCategorizer.categorize(
             CategorizationInput(
                 type = type,
                 merchant = merchant,
-                rawText = sanitized,
+                rawText = categorizerText,
                 amountCents = amountCents,
                 isTransfer = isTransfer,
                 paymentMethod = paymentMethod,
@@ -756,25 +785,18 @@ internal object AutoLedgerParser {
         )
         val category = categorization.category
 
-        val title = when {
-            type == "income" && isTransfer && merchant != null -> "收到转账 · $merchant"
-            type == "income" && merchant != null -> "收到款项 · $merchant"
-            type == "income" && bankLabel != null -> "$bankLabel · 入账"
-            type == "income" && isTransfer -> "微信转账收款"
-            type == "income" -> "自动记账: 收到款项"
-            isTransfer && merchant != null -> "转账 · $merchant"
-            merchant != null -> merchant
-            isTransfer && paymentMethod == "微信支付" -> "微信转账"
-            paymentMethod == "微信支付" -> "微信支付自动记账"
-            paymentMethod == "支付宝" -> "支付宝自动记账"
-            bankLabel != null -> "$bankLabel · 消费"
-            paymentMethod == "银行卡" -> "银行卡自动记账"
-            else -> "自动记账"
-        }
-
-        // 脱敏处理备注：隐藏 4 位以上连续数字（卡号/账号）
-        val desensitizedContent = content.replace(Regex("""\d{4,}"""), "****")
-        val sanitizedNote = "自动记账 ($paymentMethod - $category): $desensitizedContent"
+        val title = AutoLedgerContentExtractor.buildTitle(
+            details = extractedDetails,
+            type = type,
+            paymentMethod = paymentMethod,
+            channelGroup = effectiveChannelGroup
+        )
+        val sanitizedNote = AutoLedgerContentExtractor.buildNote(
+            details = extractedDetails,
+            paymentMethod = paymentMethod,
+            channelGroup = effectiveChannelGroup,
+            title = title
+        )
 
         val request = CreateTransactionRequest(
             amount = amountCents,
@@ -789,11 +811,6 @@ internal object AutoLedgerParser {
             occurredAt = FormatUtils.toBeijingIsoString(LocalDateTime.now(FormatUtils.BeijingZone))
         )
 
-        val effectiveChannelGroup = if (isWeChatBankOfficialAlert && !isExplicitWeChatWallet) {
-            NotificationChannelGroup.BANK_APP
-        } else {
-            channelGroup
-        }
         val channelHint = inferChannelHint(effectiveChannelGroup, sanitized)
         val notifyOrigin = when (effectiveChannelGroup) {
             NotificationChannelGroup.WECHAT,
@@ -806,10 +823,12 @@ internal object AutoLedgerParser {
             NotificationChannelGroup.BANK_SMS -> ORIGIN_BANK
         }
 
-        // 质量分：用于跨平台多提醒到达时的优先级仲裁（完成页 > 钱包 > 银行 App/电商 > 短信；有商户/具体分类加分）
+        // 质量分：用于跨平台多提醒到达时的优先级仲裁（完成页 > 钱包 > 银行 App/电商 > 短信；有商户/商品/扣款账户/具体分类加分）
         val qualityScore = effectiveChannelGroup.basePriority * 10 +
             (if (merchant != null) 4 else 0) +
-            (if (category != "其他" && category != "其他收入") 2 else 0)
+            (if (category != "其他" && category != "其他收入") 2 else 0) +
+            (if (extractedDetails.itemSummary != null) 2 else 0) +
+            (if (extractedDetails.fundingAccount != null || extractedDetails.discountText != null) 1 else 0)
 
         return ParsedAutoLedgerBill(
             request = request,

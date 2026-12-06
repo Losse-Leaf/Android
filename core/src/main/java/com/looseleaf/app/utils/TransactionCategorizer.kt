@@ -46,13 +46,26 @@ object TransactionCategorizer {
 
     private val GENERIC_MERCHANT_PLACEHOLDERS = setOf(
         "自动记账", "微信支付自动记账", "支付宝自动记账", "银行卡自动记账",
+        "微信支付消费", "微信支付收款", "支付宝消费", "支付宝收款",
+        "支付宝自动扣款", "微信自动扣款", "银行卡消费", "银行卡入账", "银行卡转账",
+        "花呗消费", "余额宝消费", "亲情卡消费", "云闪付消费", "京东支付", "抖音支付",
+        "自动消费", "收款入账", "转账收款", "免密支付", "退款入账", "自动扣款",
         "微信转账", "支付宝转账", "微信转账收款", "收到款项",
+        "代发工资", "工资入账", "转存", "他行来账", "银联代付",
         "消费", "入账", "收款", "付款", "转账"
     )
 
     private val GENERIC_MERCHANT_PREFIXES = listOf(
         "转账 · ", "收到转账 · ", "收到款项 · ",
         "财付通-", "财付通—", "支付宝-", "支付宝—", "微信支付-", "微信支付—"
+    )
+
+    private val GENERIC_CHANNEL_SUFFIXES = listOf(
+        " · 消费", " · 入账", " · 储蓄卡消费", " · 信用卡消费", " · 借记卡消费",
+        " · 快捷支付", " · 自动扣款", " · 免密支付", " · 刷卡消费", " · 扫码支付", " · 网上支付",
+        " · 代发工资", " · 工资入账", " · 转存", " · 他行来账", " · 行内来账", " · 跨行来账",
+        " · 跨行转入", " · 他行转入", " · 网联来账", " · 银联代付", " · 银联入账",
+        " · 结息", " · 退汇", " · 退款", " · 转账", " · 微信支付", " · 支付宝", " · 转入"
     )
 
     // 剥离通知模板固定词，防止它们污染正文分类判断
@@ -240,7 +253,7 @@ object TransactionCategorizer {
         var cleaned = raw?.trim().orEmpty()
         if (cleaned.isEmpty()) return null
         if (cleaned.startsWith("自动记账:") || cleaned.startsWith("自动记账：") ||
-            cleaned.endsWith(" · 消费") || cleaned.endsWith(" · 入账")
+            GENERIC_CHANNEL_SUFFIXES.any { cleaned.endsWith(it) }
         ) {
             return null
         }

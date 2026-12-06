@@ -77,6 +77,7 @@ import com.looseleaf.app.ui.components.ArchiveSwipeRevealRow
 import com.looseleaf.app.ui.components.FolioGlyphs
 import com.looseleaf.app.utils.CurrencyCatalog
 import com.looseleaf.app.utils.FormatUtils
+import com.looseleaf.feature.ledger.service.AutoLedgerContentExtractor
 import com.looseleaf.feature.ledger.theme.LedgerCategoryColors
 import com.looseleaf.feature.ledger.theme.LedgerTheme
 import java.time.DayOfWeek
@@ -807,27 +808,29 @@ private fun TransactionRowItem(
     val categoryColor = LedgerCategoryColors.colorForCategory(categoryName, colors.isDark)
     val displayTime = remember(tx.occurredAt) { FormatUtils.formatDisplayTime(tx.occurredAt) }
 
-    val titleText = remember(tx) {
-        val note = tx.note?.trim()
-        val title = tx.title.trim()
-        when {
-            title.isNotBlank() && title != tx.category -> title
-            !note.isNullOrBlank() -> note
-            else -> tx.category
-        }
+    val (titleText, cleanNoteHint) = remember(tx) {
+        AutoLedgerContentExtractor.formatRowDisplay(
+            rawTitle = tx.title,
+            rawNote = tx.note,
+            category = tx.category,
+            paymentMethod = tx.paymentMethod,
+            isIncome = isIncome
+        )
     }
 
-    val subtitleText = remember(tx, displayTime) {
+    val subtitleText = remember(tx, displayTime, titleText, cleanNoteHint) {
         if (isInstallmentRepay) {
             val feePart = if (tx.feeAmount > 0) "手续费 ${FormatUtils.formatMoney(tx.feeAmount)}" else null
             val accountPart = tx.paymentMethod?.takeIf { it.isNotBlank() }
             listOfNotNull("分期还款", feePart, accountPart).joinToString(" · ")
         } else {
             val channel = tx.paymentMethod?.takeIf { it.isNotBlank() } ?: "现金"
+            val effectiveChannel = if (titleText.contains(channel) || cleanNoteHint?.contains(channel) == true) null else channel
             listOfNotNull(
                 displayTime.takeIf { it.isNotBlank() },
                 tx.category.takeIf { titleText != tx.category && it.isNotBlank() },
-                channel
+                cleanNoteHint,
+                effectiveChannel
             ).joinToString(" · ")
         }
     }

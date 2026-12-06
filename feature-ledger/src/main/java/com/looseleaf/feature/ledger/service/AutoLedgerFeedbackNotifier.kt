@@ -60,11 +60,22 @@ internal object AutoLedgerFeedbackNotifier {
             val catBadge = if (isUnclassified) "待归类" else bill.request.category
             val title = "已自动记账 · $amountStr [$catBadge]"
 
+            val (displayTitle, cleanedHint) = AutoLedgerContentExtractor.formatRowDisplay(
+                rawTitle = bill.request.title,
+                rawNote = bill.request.note,
+                category = bill.request.category,
+                paymentMethod = bill.request.paymentMethod,
+                isIncome = bill.request.type == "income"
+            )
+            val pmHint = bill.request.paymentMethod?.takeIf { pm ->
+                pm.isNotBlank() && !displayTitle.contains(pm) && cleanedHint?.contains(pm) != true
+            }
             val body = listOfNotNull(
-                bill.request.title.takeIf { it.isNotBlank() },
-                bill.request.paymentMethod?.takeIf { it.isNotBlank() },
+                displayTitle.takeIf { it.isNotBlank() },
+                cleanedHint,
+                pmHint,
                 bill.categoryReason.takeIf { it.isNotBlank() }
-            ).joinToString(" · ")
+            ).distinct().joinToString(" · ")
 
             val builder = NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(CoreR.drawable.ic_auto_record)
